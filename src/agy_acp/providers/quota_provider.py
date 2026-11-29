@@ -21,6 +21,15 @@ from agy_acp.providers.telemetry import get_telemetry
 DEFAULT_QUOTA_RPC_TIMEOUT_SECONDS: float = 6.0
 _EXCLUDED_GEMINI_CHILDREN: frozenset[str] = frozenset({"antigravity-cli", "antigravity"})
 _ISOLATED_HOME_PASSTHROUGH_ENTRIES: tuple[str, ...] = ("Library", ".config", ".local", ".cache")
+_NONINTERACTIVE_BROWSER_GUARD_ENV_KEY = "SSH_CONNECTION"
+_NONINTERACTIVE_BROWSER_GUARD_ENV_VALUE = "agy-acp-noninteractive"
+
+
+def _build_noninteractive_probe_env() -> dict[str, str]:
+    """Return scrubbed env with `SSH_CONNECTION` so background `agy` probes skip browser OAuth."""
+    env = build_scrubbed_subprocess_env()
+    env.setdefault(_NONINTERACTIVE_BROWSER_GUARD_ENV_KEY, _NONINTERACTIVE_BROWSER_GUARD_ENV_VALUE)
+    return env
 
 
 def _symlink_gemini_children(src_gemini: Path, dst_gemini: Path) -> None:
@@ -86,7 +95,7 @@ async def run_agy_slash_json(
     args.extend(["--output-format", "json", "-p", normalized])
 
     with _isolated_quota_home() as tmp_home:
-        env = build_scrubbed_subprocess_env()
+        env = _build_noninteractive_probe_env()
         env["HOME"] = str(tmp_home)
         with anyio.fail_after(timeout):
             result = await anyio.run_process(args, check=False, env=env)
@@ -145,7 +154,7 @@ async def run_agy_acp_tier_json(
             with anyio.fail_after(timeout):
                 proc = await anyio.open_process(
                     [bin_path, "acp", "--stdio", "--gemini-dir", str(tmp_gemini_dir)],
-                    env=build_scrubbed_subprocess_env(),
+                    env=_build_noninteractive_probe_env(),
                     stderr=subprocess.DEVNULL,
                 )
                 async with proc:

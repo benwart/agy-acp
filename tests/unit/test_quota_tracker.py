@@ -1478,3 +1478,65 @@ async def test_run_agy_acp_tier_json_isolates_gemini_dir_and_cleans_up(
     ]
     assert len(recorded_after) == 2
     assert not Path(recorded_after[1]).exists()
+
+
+async def test_quota_and_tier_probes_suppress_interactive_browser_popups(
+    tmp_path: Any,
+    monkeypatch: Any,
+) -> None:
+    """Verify quota/tier probes set `SSH_CONNECTION` so `agy` skips background browser OAuth."""
+    import json
+    import stat
+
+    from agy_acp.providers.quota_provider import run_agy_acp_tier_json, run_agy_slash_json
+
+    monkeypatch.delenv("SSH_CONNECTION", raising=False)
+    env_record = tmp_path / "probe-env.jsonl"
+
+    fake_agy = tmp_path / "fake-agy-probe-env"
+    fake_agy.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, os, sys\n"
+        f"with open({str(env_record)!r}, 'a', encoding='utf-8') as fh:\n"
+        "    rec = {'argv': sys.argv[1:], 'ssh': os.environ.get('SSH_CONNECTION')}\n"
+        "    fh.write(json.dumps(rec) + '\\n')\n"
+        "if 'acp' in sys.argv:\n"
+        "    for line in sys.stdin:\n"
+        "        if not line.strip(): continue\n"
+        "        msg = json.loads(line)\n"
+        "        mid = msg.get('id')\n"
+        "        method = msg.get('method')\n"
+        "        if method == 'initialize':\n"
+        "            res = {'jsonrpc': '2.0', 'id': mid, 'result': {\n"
+        "                'protocolVersion': 1,\n"
+        "                'agentCapabilities': {'_meta': {'antigravity': {'tier': True}}},\n"
+        "            }}\n"
+        "            sys.stdout.write(json.dumps(res) + '\\n')\n"
+        "            sys.stdout.flush()\n"
+        "        elif method == 'authenticate':\n"
+        "            res = {'jsonrpc': '2.0', 'id': mid, 'result': {\n"
+        "                '_meta': {'antigravity': {'tier': {\n"
+        "                    'id': 'g1-ultra-tier', 'name': 'Google AI Ultra', 'upgradeUri': '',\n"
+        "                }}}\n"
+        "            }}\n"
+        "            sys.stdout.write(json.dumps(res) + '\\n')\n"
+        "            sys.stdout.flush()\n"
+        "else:\n"
+        "    out = {'status': 'SUCCESS', 'command': {'name': 'usage', 'data': {'groups': []}}}\n"
+        "    print(json.dumps(out))\n",
+        encoding="utf-8",
+    )
+    fake_agy.chmod(fake_agy.stat().st_mode | stat.S_IEXEC)
+
+    await run_agy_slash_json("/usage", agy_bin=fake_agy)
+    tier = await run_agy_acp_tier_json(agy_bin=fake_agy)
+    assert tier == {"id": "g1-ultra-tier", "name": "Google AI Ultra", "upgradeUri": ""}
+
+    records = [
+        json.loads(line)
+        for line in env_record.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert len(records) == 2
+    assert records[0]["ssh"] == "agy-acp-noninteractive"
+    assert records[1]["ssh"] == "agy-acp-noninteractive"

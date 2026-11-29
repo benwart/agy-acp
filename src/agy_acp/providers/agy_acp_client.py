@@ -91,6 +91,15 @@ _TRANSIENT_SESSION_NEW_MARKERS: tuple[str, ...] = (
     "failed to start antigravity conversation",
     "initialized by another opener",
 )
+DEFAULT_AUTH_TIMEOUT_SECONDS: float = 180.0
+_AUTH_FAILURE_COOLDOWN_SECONDS: float = 15.0
+_AUTH_REQUIRED_MARKERS: tuple[str, ...] = (
+    "authentication required",
+    "unauthenticated",
+    "not logged in",
+    "sign-in required",
+    "signinrequired",
+)
 
 
 def _is_transient_session_new_error(exc: AgyAcpRpcError) -> bool:
@@ -99,6 +108,12 @@ def _is_transient_session_new_error(exc: AgyAcpRpcError) -> bool:
         return False
     haystack = f"{exc} {exc.data or ''}".lower()
     return any(marker in haystack for marker in _TRANSIENT_SESSION_NEW_MARKERS)
+
+
+def _is_auth_required_error(exc: AgyAcpRpcError) -> bool:
+    """Return True when `exc` indicates `agy acp` requires interactive sign-in."""
+    haystack = f"{exc.rpc_message} {exc.data or ''}".lower()
+    return exc.code == -32000 or any(marker in haystack for marker in _AUTH_REQUIRED_MARKERS)
 
 
 def _unlink_temp_files(paths: Iterable[Path]) -> None:
@@ -1433,6 +1448,7 @@ class AgyAcpClientProvider:
         base_gemini_dir: Path | None = None,
         env: Mapping[str, str] | None = None,
         rpc_timeout: float = 60.0,
+        auth_timeout: float = DEFAULT_AUTH_TIMEOUT_SECONDS,
     ) -> None:
         self._explicit_bin = bin_path
         self._store = state_store or SqliteStateStoreProvider(save_dir)
@@ -1440,8 +1456,12 @@ class AgyAcpClientProvider:
         self._base_gemini_dir = base_gemini_dir
         self._base_env: dict[str, str] = dict(env) if env is not None else {}
         self._rpc_timeout = rpc_timeout
+        self._auth_timeout = auth_timeout
 
         self._conn_lock = anyio.Lock()
+        self._auth_lock = anyio.Lock()
+        self._auth_generation = 0
+        self._last_auth_failure_at: float | None = None
         self._conns: dict[str, _AcpSubprocessConnection] = {}
         self._lazy_workspaces: dict[str, _LazyMcpWorkspace] = {}
         self._session_profiles: dict[str, tuple[str, dict[str, Any] | None]] = {}
@@ -1676,6 +1696,52 @@ class AgyAcpClientProvider:
             with contextlib.suppress(BaseException):
                 await conn.close()
 
+    async def authenticate_oauth_personal(
+        self,
+        *,
+        profile_key: str = "",
+        lazy_mcp_config: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Run single-flight `authenticate(oauth-personal)` via `agy acp` loopback browser OAuth."""
+        seen_generation = self._auth_generation
+        async with self._auth_lock:
+            if self._auth_generation > seen_generation:
+                return {}
+            if (
+                self._last_auth_failure_at is not None
+                and (time.monotonic() - self._last_auth_failure_at) < _AUTH_FAILURE_COOLDOWN_SECONDS
+            ):
+                raise AgyAcpError(
+                    "Interactive authentication recently failed; skipping duplicate browser prompt"
+                )
+            conn = await self._ensure_connection(
+                profile_key=profile_key,
+                lazy_mcp_config=lazy_mcp_config,
+            )
+            try:
+                res = await conn.request(
+                    "authenticate",
+                    {"methodId": "oauth-personal"},
+                    timeout=self._auth_timeout,
+                )
+            except (AgyAcpError, OSError, TimeoutError) as exc:
+                self._last_auth_failure_at = time.monotonic()
+                log_acp_event(
+                    "agy_acp.authenticate_failed",
+                    save_dir_or_db=self._save_dir_or_db,
+                    error=str(exc),
+                )
+                raise
+            self._auth_generation += 1
+            self._last_auth_failure_at = None
+            self._cache_tier(self._extract_tier(res))
+            log_acp_event(
+                "agy_acp.authenticate_ok",
+                save_dir_or_db=self._save_dir_or_db,
+                generation=self._auth_generation,
+            )
+            return res
+
     async def _rpc_with_reconnect(
         self,
         method: str,
@@ -1683,15 +1749,35 @@ class AgyAcpClientProvider:
         *,
         timeout: float | None = None,
         retry_on_disconnect: bool = True,
+        retry_on_auth_required: bool = True,
         profile_key: str = "",
         lazy_mcp_config: Mapping[str, Any] | None = None,
     ) -> tuple[_AcpSubprocessConnection, dict[str, Any]]:
-        """Execute a JSON-RPC call on `agy acp`, reconnecting once on disconnect or timeout."""
+        """Execute a JSON-RPC call on `agy acp`, reconnecting once on disconnect/timeout or auth."""
         conn = await self._ensure_connection(
             profile_key=profile_key,
             lazy_mcp_config=lazy_mcp_config,
         )
         try:
+            return conn, await conn.request(method, params, timeout=timeout)
+        except AgyAcpRpcError as exc:
+            if (
+                not retry_on_auth_required
+                or method == "authenticate"
+                or not _is_auth_required_error(exc)
+            ):
+                raise
+            try:
+                await self.authenticate_oauth_personal(
+                    profile_key=profile_key,
+                    lazy_mcp_config=lazy_mcp_config,
+                )
+            except AgyAcpError, OSError, TimeoutError:
+                raise exc from None
+            conn = await self._ensure_connection(
+                profile_key=profile_key,
+                lazy_mcp_config=lazy_mcp_config,
+            )
             return conn, await conn.request(method, params, timeout=timeout)
         except (AgyAcpTransportError, TimeoutError) as exc:
             is_timeout = isinstance(exc, TimeoutError)
@@ -1739,11 +1825,7 @@ class AgyAcpClientProvider:
         with contextlib.suppress(AgyAcpError, OSError, TimeoutError):
             conn = await self._ensure_connection()
             if conn.supports_tier:
-                res = await conn.request(
-                    "authenticate",
-                    {"methodId": "oauth-personal"},
-                    timeout=min(self._rpc_timeout, 10.0),
-                )
+                res = await self.authenticate_oauth_personal()
                 cached = self._cache_tier(self._extract_tier(res))
                 if cached is not None:
                     return cached
@@ -2085,7 +2167,9 @@ class AgyAcpClientProvider:
                 effort=effort,
                 session_env=session_env,
             )
-        except AgyAcpRpcError:
+        except AgyAcpRpcError as exc:
+            if _is_auth_required_error(exc):
+                raise
             return await self.create_backend_session(
                 cwd=cwd,
                 additional_directories=additional_directories,

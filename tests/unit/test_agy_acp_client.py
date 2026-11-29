@@ -3485,3 +3485,175 @@ async def test_setup_rpc_timeout_exhaustion_returns_structured_error_and_evicts_
     entries = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines()]
     pids = list(dict.fromkeys(entry["pid"] for entry in entries))
     assert len(pids) >= 2, f"Expected retry on fresh subprocess for {hang_method}, got {entries}"
+
+
+def _write_fake_auth_recovery_agy(
+    tmp_path: Path,
+    *,
+    auth_succeeds: bool = True,
+    auth_delay_seconds: float = 0.0,
+) -> tuple[Path, Path]:
+    """Create a mock `agy acp` binary that requires `authenticate` before session RPCs."""
+    log_file = tmp_path / "auth-recovery.jsonl"
+    script = tmp_path / "fake-agy-auth-recovery"
+    script.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, sys, time\n"
+        f"LOG = {str(log_file)!r}\n"
+        f"AUTH_SUCCEEDS = {auth_succeeds!r}\n"
+        f"AUTH_DELAY = {auth_delay_seconds!r}\n"
+        "authed = False\n"
+        "def emit(obj):\n"
+        "    sys.stdout.write(json.dumps(obj) + '\\n')\n"
+        "    sys.stdout.flush()\n"
+        "for line in sys.stdin:\n"
+        "    if not line.strip(): continue\n"
+        "    msg = json.loads(line)\n"
+        "    mid = msg.get('id')\n"
+        "    method = msg.get('method')\n"
+        "    with open(LOG, 'a', encoding='utf-8') as fh:\n"
+        "        fh.write(json.dumps({'method': method, 'params': msg.get('params')}) + '\\n')\n"
+        "    if method == 'initialize':\n"
+        "        emit({'jsonrpc': '2.0', 'id': mid, 'result': {\n"
+        "            'protocolVersion': 1,\n"
+        "            'agentCapabilities': {\n"
+        "                'sessionCapabilities': {'resume': {}},\n"
+        "                '_meta': {'antigravity': {'tier': True}},\n"
+        "            },\n"
+        "        }})\n"
+        "    elif method == 'authenticate':\n"
+        "        if AUTH_DELAY > 0:\n"
+        "            time.sleep(AUTH_DELAY)\n"
+        "        if AUTH_SUCCEEDS:\n"
+        "            authed = True\n"
+        "            emit({'jsonrpc': '2.0', 'id': mid, 'result': {\n"
+        "                '_meta': {'antigravity': {'tier': {\n"
+        "                    'id': 'g1-ultra-tier', 'name': 'Google AI Ultra', 'upgradeUri': '',\n"
+        "                }}}\n"
+        "            }})\n"
+        "        else:\n"
+        "            emit({'jsonrpc': '2.0', 'id': mid, 'error': {\n"
+        "                'code': -32000, 'message': 'browser sign-in was cancelled'\n"
+        "            }})\n"
+        "    elif method in ('session/new', 'session/resume'):\n"
+        "        if not authed:\n"
+        "            emit({'jsonrpc': '2.0', 'id': mid, 'error': {\n"
+        "                'code': -32000, 'message': 'Authentication required'\n"
+        "            }})\n"
+        "            continue\n"
+        "        sid = (msg.get('params') or {}).get('sessionId') or 'agy-authed-sid'\n"
+        "        emit({'jsonrpc': '2.0', 'id': mid, 'result': {\n"
+        "            'sessionId': sid,\n"
+        "            'models': {'currentModelId': 'gemini-4-neon-medium', 'availableModels': []},\n"
+        "            'configOptions': [],\n"
+        "        }})\n"
+        "    elif method in ('session/set_config_option', 'session/set_model', 'session/close'):\n"
+        "        emit({'jsonrpc': '2.0', 'id': mid, 'result': {'configOptions': []}})\n",
+        encoding="utf-8",
+    )
+    script.chmod(script.stat().st_mode | stat.S_IEXEC)
+    return script, log_file
+
+
+async def test_auth_required_triggers_loopback_authenticate_and_retries_session(
+    tmp_path: Path,
+) -> None:
+    """Verify `-32000: Authentication required` calls `authenticate(oauth-personal)` and retries."""
+    script, log_file = _write_fake_auth_recovery_agy(
+        tmp_path,
+        auth_succeeds=True,
+        auth_delay_seconds=0.6,
+    )
+    store = SqliteStateStoreProvider(tmp_path / "auth-recover-state")
+
+    async with AgyAcpClientProvider(
+        bin_path=script,
+        state_store=store,
+        rpc_timeout=0.4,
+        auth_timeout=5.0,
+    ) as client:
+        info = await client.create_backend_session(cwd=str(tmp_path))
+
+    assert info["agySessionId"] == "agy-authed-sid"
+    assert store.load_tier() == {
+        "id": "g1-ultra-tier",
+        "name": "Google AI Ultra",
+        "upgradeUri": "",
+    }
+    methods = [
+        json.loads(line)["method"]
+        for line in log_file.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert methods[:4] == [
+        "initialize",
+        "session/new",
+        "authenticate",
+        "session/new",
+    ]
+
+
+async def test_concurrent_auth_required_deduplicates_to_single_browser_authenticate(
+    tmp_path: Path,
+) -> None:
+    """Verify concurrent unauthenticated sessions only trigger one `authenticate` RPC."""
+    script, log_file = _write_fake_auth_recovery_agy(
+        tmp_path,
+        auth_succeeds=True,
+        auth_delay_seconds=0.3,
+    )
+    results: list[dict[str, Any]] = []
+
+    async with AgyAcpClientProvider(
+        bin_path=script,
+        state_store=SqliteStateStoreProvider(tmp_path / "auth-dedup-state"),
+        auth_timeout=5.0,
+    ) as client:
+
+        async def _open() -> None:
+            results.append(await client.create_backend_session(cwd=str(tmp_path)))
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(_open)
+            tg.start_soon(_open)
+
+    assert len(results) == 2
+    assert all(r["agySessionId"] == "agy-authed-sid" for r in results)
+    methods = [
+        json.loads(line)["method"]
+        for line in log_file.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert methods.count("authenticate") == 1
+
+
+async def test_auth_required_failure_propagates_and_avoids_duplicate_browser_prompts(
+    tmp_path: Path,
+) -> None:
+    """Verify failed `authenticate` propagates `-32000` and cooldown blocks immediate re-prompts."""
+    from agy_acp.providers.agy_acp_client import AgyAcpRpcError
+
+    script, log_file = _write_fake_auth_recovery_agy(
+        tmp_path,
+        auth_succeeds=False,
+    )
+
+    async with AgyAcpClientProvider(
+        bin_path=script,
+        state_store=SqliteStateStoreProvider(tmp_path / "auth-fail-state"),
+        auth_timeout=5.0,
+    ) as client:
+        with pytest.raises(AgyAcpRpcError, match="Authentication required"):
+            await client.load_backend_session(
+                agy_session_id="agy-existing",
+                cwd=str(tmp_path),
+            )
+        with pytest.raises(AgyAcpRpcError, match="Authentication required"):
+            await client.create_backend_session(cwd=str(tmp_path))
+
+    methods = [
+        json.loads(line)["method"]
+        for line in log_file.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert methods.count("authenticate") == 1
