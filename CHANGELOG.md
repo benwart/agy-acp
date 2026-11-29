@@ -1,3 +1,9 @@
+## [1.12.1](https://github.com/benwart/agy-acp/compare/v1.12.0...v1.12.1) (2026-11-29)
+
+### Bug Fixes
+
+* **auth:** use loopback OAuth recovery and suppress background OOB browser popups ([c9b4244](https://github.com/benwart/agy-acp/commit/c9b4244869417dc2fb55e8c75394510e4415ec88))
+
 ## [1.12.0](https://github.com/benwart/agy-acp/compare/v1.11.1...v1.12.0) (2026-11-28)
 
 ### Features
