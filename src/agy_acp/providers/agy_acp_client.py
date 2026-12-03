@@ -554,20 +554,30 @@ def _build_session_meta(system_prompt_append: str | None) -> dict[str, Any] | No
     return None
 
 
-def _extract_supports_session_resume(init_res: Mapping[str, Any]) -> bool:
-    """Return whether `initialize` capabilities advertise ACP `session/resume` support."""
+def _extract_supports_session_capability(init_res: Mapping[str, Any], cap_name: str) -> bool:
+    """Return whether `initialize` capabilities advertise ACP `sessionCapabilities.<cap_name>`."""
     for caps_key in ("agentCapabilities", "agent_capabilities"):
         caps = init_res.get(caps_key)
         if not isinstance(caps, Mapping):
             continue
         for sess_key in ("sessionCapabilities", "session_capabilities"):
             sess_caps = caps.get(sess_key)
-            if not isinstance(sess_caps, Mapping) or "resume" not in sess_caps:
+            if not isinstance(sess_caps, Mapping) or cap_name not in sess_caps:
                 continue
-            resume_cap = sess_caps["resume"]
-            if isinstance(resume_cap, Mapping) or resume_cap is True:
+            cap_val = sess_caps[cap_name]
+            if isinstance(cap_val, Mapping) or cap_val is True:
                 return True
     return False
+
+
+def _extract_supports_session_resume(init_res: Mapping[str, Any]) -> bool:
+    """Return whether `initialize` capabilities advertise ACP `session/resume` support."""
+    return _extract_supports_session_capability(init_res, "resume")
+
+
+def _extract_supports_session_fork(init_res: Mapping[str, Any]) -> bool:
+    """Return whether `initialize` capabilities advertise ACP `session/fork` support."""
+    return _extract_supports_session_capability(init_res, "fork")
 
 
 def _normalize_discovered_models(raw_models: Any) -> list[dict[str, str]]:
@@ -1059,6 +1069,7 @@ class _AcpSubprocessConnection:
         self.initialized = False
         self.supports_tier = False
         self.supports_session_resume = False
+        self.supports_session_fork = False
         self._tg_stack: contextlib.AsyncExitStack | None = None
         self._actor_task: asyncio.Task[None] | None = None
 
@@ -1549,6 +1560,14 @@ class AgyAcpClientProvider:
         """Return the active `agy acp` process PID if connected, else `None`."""
         return self._conn.pid if self._conn is not None and not self._conn.is_closed else None
 
+    @property
+    def supports_session_fork(self) -> bool | None:
+        """Return whether the active `agy acp` connection advertises `session/fork`, or `None`."""
+        conn = self._conn
+        if conn is not None and not conn.is_closed and conn.initialized:
+            return conn.supports_session_fork
+        return None
+
     async def __aenter__(self) -> Self:
         if self._tg_stack is None:
             self._tg_stack = contextlib.AsyncExitStack()
@@ -1687,6 +1706,7 @@ class AgyAcpClientProvider:
                 or (isinstance(top_agy, Mapping) and top_agy.get("tier"))
             )
             conn.supports_session_resume = _extract_supports_session_resume(init_res)
+            conn.supports_session_fork = _extract_supports_session_fork(init_res)
             self._conns[profile_key] = conn
             return conn
 
@@ -2022,7 +2042,7 @@ class AgyAcpClientProvider:
         effort: str | None = "medium",
         session_env: Mapping[str, str] | None = None,
     ) -> dict[str, Any]:
-        """Execute `session/new`, `session/resume`, or `session/load` with lazy MCP routing."""
+        """Execute `session/new`, `session/resume`, `session/load`, or `session/fork`."""
         profile_key, lazy_mcp_config = self._compute_mcp_profile(mcp_servers, session_env)
         clean_dirs = [str(d).strip() for d in (additional_directories or ()) if str(d).strip()]
         params: dict[str, Any] = {
@@ -2043,6 +2063,15 @@ class AgyAcpClientProvider:
             )
             if not init_conn.supports_session_resume:
                 effective_method = "session/load"
+        elif rpc_method == "session/fork":
+            if not (agy_session_id and agy_session_id.strip()):
+                raise AgyAcpRpcError(-32602, "session/fork requires a non-empty agy_session_id")
+            init_conn = await self._ensure_connection(
+                profile_key=profile_key,
+                lazy_mcp_config=lazy_mcp_config,
+            )
+            if not init_conn.supports_session_fork:
+                raise AgyAcpRpcError(-32601, "session/fork is not supported by agy acp")
 
         if effective_method == "session/new":
             conn, res = await self._session_new_with_retry(
@@ -2060,6 +2089,11 @@ class AgyAcpClientProvider:
                     lazy_mcp_config=lazy_mcp_config,
                 )
             except AgyAcpRpcError as exc:
+                if effective_method == "session/fork" and exc.code == -32601:
+                    active_conn = self._conns.get(profile_key)
+                    if active_conn is not None:
+                        active_conn.supports_session_fork = False
+                    raise
                 if effective_method != "session/resume" or exc.code != -32601:
                     raise
                 active_conn = self._conns.get(profile_key)
@@ -2073,10 +2107,19 @@ class AgyAcpClientProvider:
                     profile_key=profile_key,
                     lazy_mcp_config=lazy_mcp_config,
                 )
-        sid = str(res.get("sessionId") or (agy_session_id or "")).strip()
-        if not sid:
-            err_code = -32002 if effective_method in {"session/load", "session/resume"} else -32603
-            raise AgyAcpRpcError(err_code, f"{effective_method} returned empty sessionId")
+        if effective_method == "session/fork":
+            sid = str(res.get("sessionId") or "").strip()
+            if not sid:
+                raise AgyAcpRpcError(-32603, "session/fork returned empty sessionId")
+            if sid == agy_session_id:
+                raise AgyAcpRpcError(-32603, "session/fork returned source sessionId")
+        else:
+            sid = str(res.get("sessionId") or (agy_session_id or "")).strip()
+            if not sid:
+                err_code = (
+                    -32002 if effective_method in {"session/load", "session/resume"} else -32603
+                )
+                raise AgyAcpRpcError(err_code, f"{effective_method} returned empty sessionId")
         await conn.wait_idle(sid)
 
         self._session_profiles[sid] = (profile_key, lazy_mcp_config)
@@ -2180,6 +2223,33 @@ class AgyAcpClientProvider:
                 effort=effort,
                 session_env=session_env,
             )
+
+    async def fork_backend_session(
+        self,
+        *,
+        agy_session_id: str,
+        cwd: str,
+        additional_directories: Sequence[str] | None = None,
+        mcp_servers: Sequence[Mapping[str, Any]] | None = None,
+        system_prompt_append: str | None = None,
+        model: str | None = None,
+        mode: str = "auto",
+        effort: str | None = "medium",
+        session_env: Mapping[str, str] | None = None,
+    ) -> dict[str, Any]:
+        """Fork an existing `agy acp` session natively via `session/fork`."""
+        return await self._open_backend_session(
+            "session/fork",
+            agy_session_id=agy_session_id,
+            cwd=cwd,
+            additional_directories=additional_directories,
+            mcp_servers=mcp_servers,
+            system_prompt_append=system_prompt_append,
+            model=model,
+            mode=mode,
+            effort=effort,
+            session_env=session_env,
+        )
 
     async def set_backend_model(self, agy_session_id: str, model_id: str) -> dict[str, Any]:
         """Call `session/set_model` on `agy acp`."""
