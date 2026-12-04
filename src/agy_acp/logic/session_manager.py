@@ -36,6 +36,7 @@ from agy_acp.logic.tool_classifier import (
 )
 from agy_acp.logic.wire import EngineWireAdapter, McpServerStatus, V2KiroWireAdapter
 from agy_acp.logic.wire.base import DEFAULT_MODEL_ID
+from agy_acp.providers.acp_logger import log_acp_event
 from agy_acp.providers.agy_acp_client import AgyAcpClientProvider
 from agy_acp.providers.state_store import SqliteStateStoreProvider
 from agy_acp.providers.telemetry import TelemetryCallbacks, get_telemetry
@@ -1442,6 +1443,7 @@ class SessionManager:
 
         source_turns = self._store.get_session_turns(source_session_id)
         turns_to_copy = list(source_turns)
+        truncated_mid_history = False
         if message_id:
             matched_idx = next(
                 (
@@ -1453,23 +1455,105 @@ class SessionManager:
             )
             if matched_idx is not None:
                 turns_to_copy = source_turns[: matched_idx + 1]
+                truncated_mid_history = matched_idx < len(source_turns) - 1
 
-        draft_state.update(
-            {
-                "agyConversationId": None,
-                "cancelled": False,
-                "contextPaths": copy.deepcopy(source.get("contextPaths", [])),
-                "knowledgeEntries": copy.deepcopy(source.get("knowledgeEntries", [])),
-                "compactedSummary": (
-                    _format_remaining_turns_summary(turns_to_copy)
-                    if turns_to_copy
-                    else source.get("compactedSummary")
-                ),
-                "reinjectAgentPrompt": (
-                    True if turns_to_copy else bool(source.get("reinjectAgentPrompt", False))
-                ),
-            }
-        )
+        source_agy_id = str(source.get("agyConversationId") or "").strip()
+        forked_agy_id: str | None = None
+        fork_backend = getattr(self._cli, "fork_backend_session", None)
+        supports_fork = getattr(self._cli, "supports_session_fork", None)
+        if (
+            source_agy_id
+            and not truncated_mid_history
+            and callable(fork_backend)
+            and supports_fork is not False
+        ):
+            effective_session = (
+                draft_state
+                if self._mcp_enabled
+                else {**draft_state, "mcp_servers": [], "wire_mcp_servers": []}
+            )
+            raw_dirs = draft_state.get("additionalDirectories")
+            clean_dirs = (
+                [str(d).strip() for d in raw_dirs if isinstance(d, str) and d.strip()]
+                if isinstance(raw_dirs, list)
+                else []
+            )
+            try:
+                fork_res = await fork_backend(
+                    agy_session_id=source_agy_id,
+                    cwd=str(draft_state.get("cwd") or ""),
+                    additional_directories=clean_dirs or None,
+                    mcp_servers=effective_session.get("mcp_servers"),
+                    system_prompt_append=_build_system_prompt_append(effective_session),
+                    model=str(draft_state.get("model") or "") or None,
+                    mode=str(draft_state.get("mode", "auto")),
+                    effort=str(draft_state.get("reasoning_effort") or DEFAULT_REASONING_EFFORT),
+                    session_env=_extract_session_mcp_env(
+                        effective_session,
+                        session_id=new_sid,
+                        state_db_path=self._store.db_path,
+                    ),
+                )
+                candidate_agy_id = (
+                    str(fork_res.get("agySessionId") or "").strip()
+                    if isinstance(fork_res, Mapping)
+                    else ""
+                )
+                if candidate_agy_id and candidate_agy_id != source_agy_id:
+                    forked_agy_id = candidate_agy_id
+                    if isinstance(fork_res, Mapping):
+                        fork_models = fork_res.get("models")
+                        if isinstance(fork_models, list) and fork_models:
+                            available_models = fork_models
+                else:
+                    log_acp_event(
+                        "session.native_fork_fallback",
+                        save_dir_or_db=self._store.db_path,
+                        level="warning",
+                        source_session_id=source_session_id,
+                        new_session_id=new_sid,
+                        source_agy_session_id=source_agy_id,
+                        reason="empty_or_unchanged_session_id",
+                    )
+            except Exception as exc:
+                log_acp_event(
+                    "session.native_fork_fallback",
+                    save_dir_or_db=self._store.db_path,
+                    level="warning",
+                    source_session_id=source_session_id,
+                    new_session_id=new_sid,
+                    source_agy_session_id=source_agy_id,
+                    error=str(exc),
+                )
+
+        if forked_agy_id is not None:
+            draft_state.update(
+                {
+                    "agyConversationId": forked_agy_id,
+                    "cancelled": False,
+                    "contextPaths": copy.deepcopy(source.get("contextPaths", [])),
+                    "knowledgeEntries": copy.deepcopy(source.get("knowledgeEntries", [])),
+                    "compactedSummary": None,
+                    "reinjectAgentPrompt": False,
+                }
+            )
+        else:
+            draft_state.update(
+                {
+                    "agyConversationId": None,
+                    "cancelled": False,
+                    "contextPaths": copy.deepcopy(source.get("contextPaths", [])),
+                    "knowledgeEntries": copy.deepcopy(source.get("knowledgeEntries", [])),
+                    "compactedSummary": (
+                        _format_remaining_turns_summary(turns_to_copy)
+                        if turns_to_copy
+                        else source.get("compactedSummary")
+                    ),
+                    "reinjectAgentPrompt": (
+                        True if turns_to_copy else bool(source.get("reinjectAgentPrompt", False))
+                    ),
+                }
+            )
 
         forked_state = self._store.upsert_session(draft_state)
         self._process_session_ids.add(new_sid)

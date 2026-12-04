@@ -1609,3 +1609,134 @@ async def test_prompt_passes_policy_recovery_and_reinforces_legacy_session_once(
         prompt_blocks=[{"type": "text", "text": "plain reply"}],
     )
     assert captured_calls[2]["allow_policy_recovery"] is False
+
+
+async def test_fork_session_native_agy_fork_and_fallbacks(tmp_path: Path) -> None:
+    """Verify native `session/fork` delegation and all local summary-replay fallback paths."""
+    from agy_acp.providers.agy_acp_client import AgyAcpClientProvider, AgyAcpRpcError
+    from agy_acp.providers.state_store import SqliteStateStoreProvider
+
+    fork_calls: list[dict[str, Any]] = []
+
+    class _ForkCli(AgyAcpClientProvider):
+        def __init__(self, state_store: SqliteStateStoreProvider) -> None:
+            super().__init__(state_store=state_store)
+            self.fake_supports_fork: bool | None = True
+            self.fork_error: Exception | None = None
+            self.next_fork_id = "agy-forked-1"
+
+        @property
+        def supports_session_fork(self) -> bool | None:
+            return self.fake_supports_fork
+
+        async def discover_models(
+            self,
+            *,
+            cwd: str = ".",
+            refresh: bool = False,
+        ) -> list[dict[str, str]]:
+            return [{"modelId": "gemini-4-carbon-medium", "name": "Gemini 4 Carbon"}]
+
+        async def fork_backend_session(self, **kwargs: Any) -> dict[str, Any]:
+            fork_calls.append(kwargs)
+            if self.fork_error is not None:
+                raise self.fork_error
+            return {
+                "agySessionId": self.next_fork_id,
+                "models": [{"modelId": "gemini-4-carbon-medium", "name": "Gemini 4 Carbon"}],
+                "modes": {},
+                "configOptions": [],
+            }
+
+    store = SqliteStateStoreProvider(tmp_path / "state")
+    cli = _ForkCli(state_store=store)
+    mgr = SessionManager(state_store=store, cli_provider=cli)
+
+    desc = await mgr.create_session(cwd=str(tmp_path))
+    sid = desc["sessionId"]
+    state = mgr.get_session(sid)
+    state["agyConversationId"] = "agy-src-1"
+    store.upsert_session(state)
+    store.append_session_turn(
+        session_id=sid,
+        user_message_id="msg-1",
+        prompt_blocks=[{"type": "text", "text": "Turn 1"}],
+        assistant_text="Reply 1",
+    )
+    store.append_session_turn(
+        session_id=sid,
+        user_message_id="msg-2",
+        prompt_blocks=[{"type": "text", "text": "Turn 2"}],
+        assistant_text="Reply 2",
+    )
+
+    # 1. Full fork -> uses native session/fork
+    full_fork = await mgr.fork_session(source_session_id=sid)
+    full_state = mgr.get_session(full_fork["sessionId"])
+    assert len(fork_calls) == 1
+    assert fork_calls[0]["agy_session_id"] == "agy-src-1"
+    assert full_state["agyConversationId"] == "agy-forked-1"
+    assert full_state["compactedSummary"] is None
+    assert full_state["reinjectAgentPrompt"] is False
+    assert [t["user_message_id"] for t in store.get_session_turns(full_fork["sessionId"])] == [
+        "msg-1",
+        "msg-2",
+    ]
+
+    # 2. Latest-turn message_id -> still uses native session/fork (no truncation)
+    cli.next_fork_id = "agy-forked-2"
+    latest_fork = await mgr.fork_session(source_session_id=sid, message_id="msg-2")
+    latest_state = mgr.get_session(latest_fork["sessionId"])
+    assert len(fork_calls) == 2
+    assert latest_state["agyConversationId"] == "agy-forked-2"
+    assert latest_state["compactedSummary"] is None
+    assert latest_state["reinjectAgentPrompt"] is False
+
+    # 3. Mid-history message_id -> skips native fork, uses local summary replay
+    mid_fork = await mgr.fork_session(source_session_id=sid, message_id="msg-1")
+    mid_state = mgr.get_session(mid_fork["sessionId"])
+    assert len(fork_calls) == 2  # NOT called
+    assert mid_state["agyConversationId"] is None
+    assert mid_state["reinjectAgentPrompt"] is True
+    assert "Turn 1" in (mid_state["compactedSummary"] or "")
+    assert "Turn 2" not in (mid_state["compactedSummary"] or "")
+    assert [t["user_message_id"] for t in store.get_session_turns(mid_fork["sessionId"])] == [
+        "msg-1"
+    ]
+
+    # 4. Unsupported capability -> skips native fork, falls back cleanly
+    cli.fake_supports_fork = False
+    unsup_fork = await mgr.fork_session(source_session_id=sid)
+    unsup_state = mgr.get_session(unsup_fork["sessionId"])
+    assert len(fork_calls) == 2  # NOT called
+    assert unsup_state["agyConversationId"] is None
+    assert unsup_state["reinjectAgentPrompt"] is True
+    assert "Turn 2" in (unsup_state["compactedSummary"] or "")
+
+    # 5. RPC error from native fork -> falls back cleanly
+    cli.fake_supports_fork = True
+    cli.fork_error = AgyAcpRpcError(-32603, "backend fork exploded")
+    err_fork = await mgr.fork_session(source_session_id=sid)
+    err_state = mgr.get_session(err_fork["sessionId"])
+    assert len(fork_calls) == 3
+    assert err_state["agyConversationId"] is None
+    assert err_state["reinjectAgentPrompt"] is True
+    assert "Turn 2" in (err_state["compactedSummary"] or "")
+    assert len(store.get_session_turns(err_fork["sessionId"])) == 2
+
+    # 6. Source without agyConversationId -> skips native fork, falls back cleanly
+    cli.fork_error = None
+    no_conv_desc = await mgr.create_session(cwd=str(tmp_path))
+    no_conv_sid = no_conv_desc["sessionId"]
+    store.append_session_turn(
+        session_id=no_conv_sid,
+        user_message_id="m0",
+        prompt_blocks=[{"type": "text", "text": "Only local"}],
+        assistant_text="Local reply",
+    )
+    no_conv_fork = await mgr.fork_session(source_session_id=no_conv_sid)
+    no_conv_state = mgr.get_session(no_conv_fork["sessionId"])
+    assert len(fork_calls) == 3  # NOT called
+    assert no_conv_state["agyConversationId"] is None
+    assert no_conv_state["reinjectAgentPrompt"] is True
+    assert "Only local" in (no_conv_state["compactedSummary"] or "")

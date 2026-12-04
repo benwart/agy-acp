@@ -3657,3 +3657,206 @@ async def test_auth_required_failure_propagates_and_avoids_duplicate_browser_pro
         if line.strip()
     ]
     assert methods.count("authenticate") == 1
+
+
+def test_extract_supports_session_fork_variants() -> None:
+    """Verify `_extract_supports_session_fork` handles camelCase, snake_case, dict/bool, absent."""
+    from agy_acp.providers.agy_acp_client import _extract_supports_session_fork
+
+    assert _extract_supports_session_fork(
+        {"agentCapabilities": {"sessionCapabilities": {"fork": {}}}}
+    )
+    assert _extract_supports_session_fork(
+        {"agentCapabilities": {"sessionCapabilities": {"fork": True}}}
+    )
+    assert _extract_supports_session_fork(
+        {"agent_capabilities": {"session_capabilities": {"fork": {}}}}
+    )
+    assert _extract_supports_session_fork(
+        {"agent_capabilities": {"session_capabilities": {"fork": True}}}
+    )
+    assert not _extract_supports_session_fork(
+        {"agentCapabilities": {"sessionCapabilities": {"fork": False}}}
+    )
+    assert not _extract_supports_session_fork(
+        {"agentCapabilities": {"sessionCapabilities": {"fork": None}}}
+    )
+    assert not _extract_supports_session_fork(
+        {"agentCapabilities": {"sessionCapabilities": {"resume": {}}}}
+    )
+    assert not _extract_supports_session_fork({})
+
+
+async def test_fork_backend_session_sends_session_fork_and_returns_forked_id(
+    tmp_path: Path,
+) -> None:
+    """Verify `fork_backend_session` sends `session/fork` with full payload and caches state."""
+    import sys
+
+    trace_file = tmp_path / "fork-trace.jsonl"
+    fake_agy = tmp_path / "fake-agy-fork.py"
+    fake_agy.write_text(
+        f"""#!{sys.executable}
+import json, os, sys
+
+trace_path = os.environ["AGY_TRACE"]
+MODELS = [
+    {{"modelId": "gemini-4-carbon-medium", "name": "Gemini 4 Carbon"}},
+]
+
+for raw in sys.stdin:
+    if not raw.strip():
+        continue
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {{}}
+    with open(trace_path, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps({{"method": method, "params": params}}) + "\\n")
+    if method == "initialize":
+        resp = {{
+            "protocolVersion": 1,
+            "agentCapabilities": {{
+                "loadSession": True,
+                "sessionCapabilities": {{"resume": {{}}, "fork": {{}}}},
+            }},
+        }}
+    elif method == "session/fork":
+        resp = {{
+            "sessionId": "agy-forked-42",
+            "models": {{"currentModelId": "gemini-4-carbon-medium", "availableModels": MODELS}},
+            "modes": {{"currentModeId": "default", "availableModes": [{{"id": "default"}}]}},
+            "configOptions": [{{"id": "thought_level", "currentValue": "medium"}}],
+        }}
+    else:
+        resp = {{}}
+    sys.stdout.write(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": resp}}) + "\\n")
+    sys.stdout.flush()
+""",
+        encoding="utf-8",
+    )
+    fake_agy.chmod(fake_agy.stat().st_mode | stat.S_IEXEC)
+
+    store = SqliteStateStoreProvider(tmp_path / "fork-state")
+    extra_dir = str(tmp_path / "extra-dir")
+    async with AgyAcpClientProvider(
+        bin_path=fake_agy,
+        state_store=store,
+        env={"AGY_TRACE": str(trace_file)},
+    ) as client:
+        assert client.supports_session_fork is None
+        res = await client.fork_backend_session(
+            agy_session_id="agy-src-1",
+            cwd=str(tmp_path),
+            additional_directories=[extra_dir],
+            system_prompt_append="Keep terse.",
+            model="gemini-4-carbon-medium",
+            mode="auto",
+            effort="medium",
+        )
+        assert client.supports_session_fork is True
+
+    assert res["agySessionId"] == "agy-forked-42"
+    assert res["models"][0]["modelId"] == "gemini-4-carbon-medium"
+    assert res["modes"]["currentModeId"] == "default"
+    assert res["configOptions"][0]["id"] == "thought_level"
+
+    traces = [
+        json.loads(line)
+        for line in trace_file.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    fork_calls = [t for t in traces if t["method"] == "session/fork"]
+    assert len(fork_calls) == 1
+    assert fork_calls[0]["params"] == {
+        "sessionId": "agy-src-1",
+        "cwd": str(tmp_path),
+        "additionalDirectories": [extra_dir],
+        "mcpServers": [],
+        "_meta": {"antigravity": {"systemPrompt": {"append": "Keep terse."}}},
+    }
+
+
+async def test_fork_backend_session_rejects_when_unsupported_or_empty_session_id(
+    tmp_path: Path,
+) -> None:
+    """Verify `fork_backend_session` fails fast on unsupported `agy`, empty ID, or `-32601`."""
+    import sys
+
+    from agy_acp.providers.agy_acp_client import AgyAcpRpcError
+
+    def _write_script(name: str, *, advertise_fork: bool, fork_mode: str) -> tuple[Path, Path]:
+        trace = tmp_path / f"{name}.jsonl"
+        script = tmp_path / f"{name}.py"
+        caps = {"resume": {}, "fork": {}} if advertise_fork else {"resume": {}}
+        script.write_text(
+            f"""#!{sys.executable}
+import json, os, sys
+
+trace_path = os.environ["AGY_TRACE"]
+for raw in sys.stdin:
+    if not raw.strip():
+        continue
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    method = msg.get("method")
+    with open(trace_path, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps({{"method": method}}) + "\\n")
+    if method == "initialize":
+        out = {{"jsonrpc": "2.0", "id": mid, "result": {{
+            "protocolVersion": 1,
+            "agentCapabilities": {{"sessionCapabilities": {json.dumps(caps)}}},
+        }}}}
+    elif method == "session/fork" and {fork_mode!r} == "method_not_found":
+        out = {{
+            "jsonrpc": "2.0",
+            "id": mid,
+            "error": {{"code": -32601, "message": "Method not found"}},
+        }}
+    elif method == "session/fork" and {fork_mode!r} == "empty":
+        out = {{"jsonrpc": "2.0", "id": mid, "result": {{"sessionId": ""}}}}
+    else:
+        out = {{"jsonrpc": "2.0", "id": mid, "result": {{}}}}
+    sys.stdout.write(json.dumps(out) + "\\n")
+    sys.stdout.flush()
+""",
+            encoding="utf-8",
+        )
+        script.chmod(script.stat().st_mode | stat.S_IEXEC)
+        return script, trace
+
+    # 1. Older agy without fork capability -> no session/fork RPC sent
+    s_old, t_old = _write_script("old_agy", advertise_fork=False, fork_mode="empty")
+    async with AgyAcpClientProvider(
+        bin_path=s_old,
+        state_store=SqliteStateStoreProvider(tmp_path / "old-state"),
+        env={"AGY_TRACE": str(t_old)},
+    ) as client:
+        with pytest.raises(AgyAcpRpcError) as exc_info:
+            await client.fork_backend_session(agy_session_id="agy-1", cwd=str(tmp_path))
+        assert exc_info.value.code == -32601
+        assert client.supports_session_fork is False
+    assert [json.loads(line)["method"] for line in t_old.read_text().splitlines()] == ["initialize"]
+
+    # 2. Empty sessionId returned -> raises -32603
+    s_empty, t_empty = _write_script("empty_agy", advertise_fork=True, fork_mode="empty")
+    async with AgyAcpClientProvider(
+        bin_path=s_empty,
+        state_store=SqliteStateStoreProvider(tmp_path / "empty-state"),
+        env={"AGY_TRACE": str(t_empty)},
+    ) as client:
+        with pytest.raises(AgyAcpRpcError) as exc_info:
+            await client.fork_backend_session(agy_session_id="agy-1", cwd=str(tmp_path))
+        assert exc_info.value.code == -32603
+
+    # 3. Runtime -32601 -> disables supports_session_fork for subsequent checks
+    s_mnf, t_mnf = _write_script("mnf_agy", advertise_fork=True, fork_mode="method_not_found")
+    async with AgyAcpClientProvider(
+        bin_path=s_mnf,
+        state_store=SqliteStateStoreProvider(tmp_path / "mnf-state"),
+        env={"AGY_TRACE": str(t_mnf)},
+    ) as client:
+        with pytest.raises(AgyAcpRpcError) as exc_info:
+            await client.fork_backend_session(agy_session_id="agy-1", cwd=str(tmp_path))
+        assert exc_info.value.code == -32601
+        assert client.supports_session_fork is False
