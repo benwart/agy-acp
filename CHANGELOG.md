@@ -1,3 +1,10 @@
+## [1.13.1](https://github.com/benwart/agy-acp/compare/v1.13.0...v1.13.1) (2026-12-04)
+
+### Bug Fixes
+
+* **tests:** detect KiroCrew 0.15.0-rc.3 kirocrew-backend path ([d244500](https://github.com/benwart/agy-acp/commit/d24450042415d1ce473bdc41f3ad9f4074ae109c))
+* **tests:** detect KiroCrew 0.15.0-rc.3 kirocrew-backend path ([#30](https://github.com/benwart/agy-acp/issues/30)) ([8761a3e](https://github.com/benwart/agy-acp/commit/8761a3effce9ec7a458101177baf3ea97878a73e))
+
 ## [1.13.0](https://github.com/benwart/agy-acp/compare/v1.12.4...v1.13.0) (2026-12-04)
 
 ### Features
