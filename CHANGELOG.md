@@ -1,3 +1,15 @@
+## [1.13.0](https://github.com/benwart/agy-acp/compare/v1.12.4...v1.13.0) (2026-12-04)
+
+### Features
+
+* **acp:** use native agy session/fork when supported ([81e7d81](https://github.com/benwart/agy-acp/commit/81e7d813f042bb9dd2aa860d4170affef528ee49))
+* **acp:** use native agy session/fork when supported ([#28](https://github.com/benwart/agy-acp/issues/28)) ([4f2a734](https://github.com/benwart/agy-acp/commit/4f2a7346ed50b6adec5a50a3ccaf0f93bb38309f))
+
+### Bug Fixes
+
+* **compat:** sync kiro-cli 3.8.2 compat version ([2e3b61f](https://github.com/benwart/agy-acp/commit/2e3b61f0e83e072a37c5e557b024fc9a369de0b7))
+* **compat:** sync kiro-cli 3.8.2 compat version ([#29](https://github.com/benwart/agy-acp/issues/29)) ([0cf7fb2](https://github.com/benwart/agy-acp/commit/0cf7fb230a21d6529b36a578981a08f1ac3aad90))
+
 ## [1.12.4](https://github.com/benwart/agy-acp/compare/v1.12.3...v1.12.4) (2026-12-01)
 
 ### Bug Fixes
