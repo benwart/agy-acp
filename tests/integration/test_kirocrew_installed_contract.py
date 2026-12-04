@@ -29,21 +29,50 @@ from agy_acp.providers.agy_acp_client import _build_tool_event_from_record
 from agy_acp.providers.state_store import SqliteStateStoreProvider
 from tests.integration.conftest import CliResult, HarnessFactory
 
-DEFAULT_KIROCREW_PKG_DIR = Path(
-    "/Applications/KiroCrew.app/Contents/Resources/backend-dist/"
-    "kirocrew-backend-arm64/lib/python3.12/site-packages/kiro_crew"
+DEFAULT_KIROCREW_BACKEND_DIST_DIR = Path(
+    "/Applications/KiroCrew.app/Contents/Resources/backend-dist"
 )
+_KIROCREW_PKG_REL_CANDIDATES: tuple[str, ...] = (
+    "kirocrew-backend/lib/python3.12/site-packages/kiro_crew",
+    "kirocrew-backend-arm64/lib/python3.12/site-packages/kiro_crew",
+    "kirocrew-backend-x64/lib/python3.12/site-packages/kiro_crew",
+)
+DEFAULT_KIROCREW_PKG_CANDIDATES: tuple[Path, ...] = tuple(
+    DEFAULT_KIROCREW_BACKEND_DIST_DIR / rel for rel in _KIROCREW_PKG_REL_CANDIDATES
+)
+DEFAULT_KIROCREW_PKG_DIR = DEFAULT_KIROCREW_PKG_CANDIDATES[0]
+_KIROCREW_PKG_GLOB = "kirocrew-backend*/lib/python*/site-packages/kiro_crew"
 SRC_ROOT = str(Path(__file__).resolve().parents[2] / "src")
 _KIRO_VERSION_RE = re.compile(r"(\d{1,9})\.(\d{1,9})(?:\.(\d{1,9}))?(?!\d)")
 _POSSIBLE_VALUES_RE = re.compile(r"\[possible values:\s*([^\]]*)\]")
 
 
-def _resolve_kirocrew_pkg_dir() -> Path:
+def _resolve_kirocrew_pkg_dir(*, backend_dist_dir: Path | None = None) -> Path:
     override = os.environ.get("KIROCREW_PACKAGE_DIR")
-    pkg_dir = Path(override) if override else DEFAULT_KIROCREW_PKG_DIR
-    if not pkg_dir.is_dir():
-        pytest.skip(f"Installed kiro_crew package not found at {pkg_dir}")
-    return pkg_dir
+    if override:
+        pkg_dir = Path(override)
+        if not pkg_dir.is_dir():
+            pytest.skip(f"Installed kiro_crew package not found at {pkg_dir}")
+        return pkg_dir
+
+    base_dir = (
+        backend_dist_dir if backend_dist_dir is not None else DEFAULT_KIROCREW_BACKEND_DIST_DIR
+    )
+    candidates = (
+        DEFAULT_KIROCREW_PKG_CANDIDATES
+        if backend_dist_dir is None
+        else tuple(base_dir / rel for rel in _KIROCREW_PKG_REL_CANDIDATES)
+    )
+    for candidate in candidates:
+        if candidate.is_dir():
+            return candidate
+
+    if base_dir.is_dir():
+        for match in sorted(base_dir.glob(_KIROCREW_PKG_GLOB)):
+            if match.is_dir():
+                return match
+
+    pytest.skip(f"Installed kiro_crew package not found under {base_dir}")
 
 
 def _extract_module_literals(
