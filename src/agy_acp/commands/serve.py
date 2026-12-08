@@ -22,8 +22,10 @@ from agy_acp.providers.acp_logger import log_acp_event, snapshot_relevant_env
 from agy_acp.providers.telemetry import get_telemetry
 
 AGENT_ENGINE_HELP = "Engine [possible values: v2, v3]."
+WORKSPACE_TRUST_HELP = "Workspace trust [possible values: trusted, untrusted]."
 _V2_ENGINE_ALIASES: frozenset[str] = frozenset({"", "default", "v1", "v2", "kiro"})
 _V3_ENGINE_ALIASES: frozenset[str] = frozenset({"v3", "kas"})
+_WORKSPACE_TRUST_VALUES: frozenset[str] = frozenset({"trusted", "untrusted"})
 
 
 def normalize_agent_engine(agent_engine: str | None) -> Literal["v2", "v3"]:
@@ -45,6 +47,23 @@ def normalize_effort(effort: str | None) -> str | None:
         return cleaned
     choices = ", ".join(sorted(VALID_EFFORTS))
     raise ValueError(f"Unsupported --effort {effort!r}. Expected one of: {choices}.")
+
+
+def normalize_workspace_trust(
+    workspace_trust: str | None,
+) -> Literal["trusted", "untrusted"] | None:
+    """Validate and normalize optional `--workspace-trust` flag (`trusted`, `untrusted`)."""
+    if workspace_trust is None or not workspace_trust.strip():
+        return None
+    cleaned = workspace_trust.strip().lower()
+    if cleaned == "trusted":
+        return "trusted"
+    if cleaned == "untrusted":
+        return "untrusted"
+    choices = ", ".join(sorted(_WORKSPACE_TRUST_VALUES))
+    raise ValueError(
+        f"Unsupported --workspace-trust {workspace_trust!r}. Expected one of: {choices}."
+    )
 
 
 def _is_valid_rpc_id(value: Any) -> bool:
@@ -308,6 +327,7 @@ async def default(
     ] = False,
     trust_tools: str | None = None,
     login: bool = False,
+    workspace_trust: Annotated[str | None, Parameter(help=WORKSPACE_TRUST_HELP)] = None,
     *extra_args: str,
     **extra_kwargs: Any,
 ) -> int:
@@ -315,6 +335,7 @@ async def default(
     try:
         normalized_engine = normalize_agent_engine(agent_engine)
         normalized_effort = normalize_effort(effort)
+        normalized_workspace_trust = normalize_workspace_trust(workspace_trust)
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         sys.exit(2)
@@ -343,6 +364,7 @@ async def default(
             "trust_all_tools": trust_all_tools,
             "trust_tools": trust_tools,
             "login": login,
+            "workspace_trust": normalized_workspace_trust,
             "verbose": verbose,
             "debug": debug,
             "quiet": quiet,

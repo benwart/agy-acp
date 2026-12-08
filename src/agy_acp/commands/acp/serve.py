@@ -9,7 +9,13 @@ from typing import Annotated, Any
 import anyio
 from cyclopts import Parameter
 
-from agy_acp.commands.serve import AGENT_ENGINE_HELP, normalize_agent_engine, normalize_effort
+from agy_acp.commands.serve import (
+    AGENT_ENGINE_HELP,
+    WORKSPACE_TRUST_HELP,
+    normalize_agent_engine,
+    normalize_effort,
+    normalize_workspace_trust,
+)
 from agy_acp.commands.serve import default as serve_default
 
 
@@ -38,6 +44,7 @@ async def default(
     ] = False,
     trust_tools: str | None = None,
     login: bool = False,
+    workspace_trust: Annotated[str | None, Parameter(help=WORKSPACE_TRUST_HELP)] = None,
     *extra_args: str,
     **extra_kwargs: Any,
 ) -> int:
@@ -45,6 +52,7 @@ async def default(
     try:
         normalize_agent_engine(agent_engine)
         normalize_effort(effort)
+        normalize_workspace_trust(workspace_trust)
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         sys.exit(2)
@@ -69,6 +77,7 @@ async def default(
         trust_all_tools,
         trust_tools,
         login,
+        workspace_trust,
         *extra_args,
         **extra_kwargs,
     )
