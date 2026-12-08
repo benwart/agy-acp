@@ -1,3 +1,10 @@
+## [1.13.2](https://github.com/benwart/agy-acp/compare/v1.13.1...v1.13.2) (2026-12-08)
+
+### Bug Fixes
+
+* **tests:** follow kas_version_floors re-export in KiroCrew 0.15.0-rc.6 contract tests ([424b2fa](https://github.com/benwart/agy-acp/commit/424b2fa241291bdf051480a509457138c2a566dc))
+* **tests:** follow kas_version_floors re-export in KiroCrew 0.15.0-rc.6 contract tests ([#31](https://github.com/benwart/agy-acp/issues/31)) ([4ae0c6f](https://github.com/benwart/agy-acp/commit/4ae0c6f6699d2ad1bb6b717fe0c2deae5d4746e5))
+
 ## [1.13.1](https://github.com/benwart/agy-acp/compare/v1.13.0...v1.13.1) (2026-12-04)
 
 ### Bug Fixes
