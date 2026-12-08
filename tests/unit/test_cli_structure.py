@@ -20,13 +20,13 @@ def test_cli_scaffold_help_and_version(capsys: pytest.CaptureFixture[str]) -> No
         (Path(__file__).resolve().parents[2] / "pyproject.toml").read_text(encoding="utf-8")
     )
     assert __version__ == pyproject["project"]["version"]
-    assert KIRO_CLI_COMPAT_VERSION == "3.8.2"
+    assert KIRO_CLI_COMPAT_VERSION == "3.9.0"
     app(["--version"], result_action="return_value")
     version_out = capsys.readouterr().out.strip()
     assert f"{__version__} kiro-cli {KIRO_CLI_COMPAT_VERSION}" in version_out
     last_token = version_out.split()[-1]
     major, minor, patch = (int(part) for part in last_token.split(".")[:3])
-    assert (major, minor, patch) >= (3, 8, 2)
+    assert (major, minor, patch) >= (3, 9, 0)
 
     app(["--help"], result_action="return_value")
     root_help = capsys.readouterr().out
@@ -61,7 +61,7 @@ def test_update_command_refreshes_wrapper_mtime(
     assert rc == 0
     out = capsys.readouterr().out
     assert __version__ in out
-    assert "3.8.2" in out
+    assert "3.9.0" in out
     assert fake_bin.stat().st_mtime > 1_700_000_000
 
 
@@ -152,11 +152,46 @@ async def test_acp_serve_accepts_kirocrew_flags(tmp_path: Path) -> None:
         ["acp", "--with-builtin", "developer"],
         ["acp", "--agent", "kirocrew", "--model", "gemini-3.7-pro"],
         ["acp", "--agent-engine", "v3", "--authMethod", "client"],
+        ["acp", "--agent-engine", "v3", "--workspace-trust", "trusted"],
+        ["acp", "--agent-engine", "v3", "--workspace-trust", "untrusted"],
         ["acp", "--effort", "high", "-a", "--trust-tools", "fs_read"],
         ["acp", "serve", "--custom-flag", "123"],
     ):
         cmd_rc = int(app(tokens, result_action="return_int_as_exit_code_else_zero"))
         assert cmd_rc == 0
+
+
+async def test_workspace_trust_flag_validation_and_help(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify `--workspace-trust` advertises trusted/untrusted and exits 2 on invalid values."""
+    from agy_acp.commands.serve import default as serve_default
+    from agy_acp.commands.serve import normalize_workspace_trust
+
+    assert normalize_workspace_trust(None) is None
+    assert normalize_workspace_trust("  ") is None
+    assert normalize_workspace_trust("trusted") == "trusted"
+    assert normalize_workspace_trust(" UNTRUSTED ") == "untrusted"
+    with pytest.raises(ValueError, match="bogus"):
+        normalize_workspace_trust("bogus")
+
+    app(["acp", "--help"], result_action="return_value")
+    help_text = capsys.readouterr().out
+    assert "--workspace-trust" in help_text
+    assert "trusted" in help_text
+    assert "untrusted" in help_text
+
+    assert await serve_default(workspace_trust="trusted", save_dir=tmp_path) == 0
+    assert await acp_serve_cmd.default(workspace_trust="untrusted", save_dir=tmp_path) == 0
+
+    with pytest.raises(SystemExit) as cli_exc:
+        app(
+            ["acp", "--workspace-trust", "bogus", "--save-dir", str(tmp_path)],
+            result_action="return_int_as_exit_code_else_zero",
+        )
+    assert cli_exc.value.code == 2
+    assert "bogus" in capsys.readouterr().err
 
 
 async def test_default_effort_and_asbx_kiro_env_snapshot(
