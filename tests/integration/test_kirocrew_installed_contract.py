@@ -174,7 +174,7 @@ def installed_contract() -> InstalledKiroCrewContract:
     kas_wire_vals = _extract_module_literals(pkg / "acp" / "kas_wire.py")
     kas_perm_vals = _extract_module_literals(pkg / "acp" / "kas_permissions.py", pkg_root=pkg)
     kiro_harness_vals = _extract_module_literals(pkg / "acp" / "harness" / "kiro.py")
-    kas_harness_vals = _extract_module_literals(pkg / "acp" / "harness" / "kas.py")
+    kas_harness_vals = _extract_module_literals(pkg / "acp" / "harness" / "kas.py", pkg_root=pkg)
     types_vals = _extract_module_literals(pkg / "acp" / "types.py")
     spawn_launch_vals = _extract_module_literals(pkg / "acp" / "runtime_spawn_launch.py")
     fallback_vals = _extract_module_literals(pkg / "acp" / "engine_fallback.py")
@@ -194,6 +194,10 @@ def installed_contract() -> InstalledKiroCrewContract:
         ),
         "OAUTH_MIN_ENGINE_VERSION": tuple(kas_feat_vals["OAUTH_MIN_ENGINE_VERSION"]),
     }
+    if "KAS_CLIENT_ORIGIN_MIN_KIRO_CLI" in kas_harness_vals:
+        floors["KAS_CLIENT_ORIGIN_MIN_KIRO_CLI"] = tuple(
+            kas_harness_vals["KAS_CLIENT_ORIGIN_MIN_KIRO_CLI"]
+        )
 
     kas_extension_methods = (
         types_vals["METHOD_KAS_SESSION_COMPACT"],
