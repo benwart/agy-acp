@@ -1,3 +1,12 @@
+## [1.14.4](https://github.com/benwart/agy-acp/compare/v1.14.3...v1.14.4) (2026-12-12)
+
+### Bug Fixes
+
+* **security:** eliminate ReDoS backtracking in _IMAGE_FILE_URI_RE ([c5eac9a](https://github.com/benwart/agy-acp/commit/c5eac9a714126cc342b22e47de742ca421b78ebf))
+* **security:** eliminate ReDoS backtracking in _IMAGE_FILE_URI_RE ([#37](https://github.com/benwart/agy-acp/issues/37)) ([f642bda](https://github.com/benwart/agy-acp/commit/f642bda0ea345ccd6e7c29aee764a2038ea70920))
+* **security:** use PBKDF2-HMAC-SHA256 for auth credential fingerprinting ([99d6d23](https://github.com/benwart/agy-acp/commit/99d6d232493f42eab46b4ad812be54b0fdd447a4))
+* **security:** use PBKDF2-HMAC-SHA256 for auth credential fingerprinting ([#36](https://github.com/benwart/agy-acp/issues/36)) ([6a4be3a](https://github.com/benwart/agy-acp/commit/6a4be3a46dfdac58c4ee79ba5b84500cdb056677))
+
 ## [1.14.3](https://github.com/benwart/agy-acp/compare/v1.14.2...v1.14.3) (2026-12-11)
 
 ### Bug Fixes
