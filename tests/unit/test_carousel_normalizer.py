@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import time
+
 import pytest
 
 from agy_acp.logic.carousel_normalizer import (
@@ -218,3 +220,36 @@ def test_flush_prose_before_boundary_emits_inline_code_line_and_keeps_midline_st
     # Appending ```carousel on the SAME line (no newline yet) must NOT open a carousel fence!
     out = stream.feed(" ```carousel\n````carousel\n![Img](/tmp/x.png)\n````\n") + stream.flush()
     assert out == " ```carousel\n\n![Img](/tmp/x.png)\n"
+
+
+def test_normalizes_angle_bracketed_and_balanced_paren_file_uris() -> None:
+    """Angle-bracketed and balanced single-level paren file:// image URIs normalize cleanly."""
+    raw = (
+        "![Angle](<file:///Users/benwart/My Screens/shot (1).png>)\n"
+        "![Parens](file:///Users/benwart/dir(a)/shot(1)(2).png)\n"
+        "![EmptyParens](file:///Users/benwart/shot().png)\n"
+    )
+    expected = (
+        "![Angle](</Users/benwart/My Screens/shot (1).png>)\n"
+        "![Parens](</Users/benwart/dir(a)/shot(1)(2).png>)\n"
+        "![EmptyParens](</Users/benwart/shot().png>)\n"
+    )
+    assert normalize_carousel_markdown(raw) == expected
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        "![](file://" + "!" * 50_000,
+        "![](file://" + "(a)" * 20_000,
+        "![](file:///a/b/(1)" + "!" * 50_000,
+        "![](file://(" + "!" * 50_000,
+    ],
+)
+def test_image_file_uri_regex_resists_redos_backtracking(payload: str) -> None:
+    """Pathological unclosed file:// image strings must complete in linear time (CodeQL #2)."""
+    started = time.perf_counter()
+    result = normalize_carousel_markdown(payload)
+    elapsed_ms = (time.perf_counter() - started) * 1000.0
+    assert result == payload
+    assert elapsed_ms < 100.0, f"ReDoS regression: took {elapsed_ms:.1f}ms"
