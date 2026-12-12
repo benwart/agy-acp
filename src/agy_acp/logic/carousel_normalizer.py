@@ -25,7 +25,7 @@ _FENCE_PREFIX_CANDIDATE_RE = re.compile(
 _SLIDE_SPLIT_RE = re.compile(r"[ \t]*<!--\s*slide\s*-->[ \t]*", re.IGNORECASE)
 _IMAGE_FILE_URI_RE = re.compile(
     r"!\[([^\]]*)\]\("
-    r"(?:<(file://[^>\r\n]+)>|(file://(?:[^\s()\r\n]+|\([^\s()\r\n]*\))+))"
+    r"(?:<(file://[^>\r\n]+)>|(file://(?:[^\s()\r\n]|\([^\s()\r\n]*\))+))"
     r"\)",
     re.IGNORECASE,
 )
