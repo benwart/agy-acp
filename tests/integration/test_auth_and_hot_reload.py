@@ -62,7 +62,7 @@ def test_req_auth_003_cli_auth_status_reporting(
     authed = run_cli(["auth", "status", "--auth-file", str(auth_file), "--format", "json"])
     assert authed.exit_code == 0
     assert authed.json()["authenticated"] is True
-    assert authed.json()["fingerprint"].startswith("sha256:")
+    assert authed.json()["fingerprint"].startswith("pbkdf2-sha256:")
 
 
 async def test_req_auth_004_running_acp_server_hot_reloads_auth_without_restart(
