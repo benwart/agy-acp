@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from agy_acp.logic.auth_manager import AuthManager
+from agy_acp.logic.auth_manager import AuthManager, _compute_fingerprint
 
 
 def test_login_writes_atomic_credentials(tmp_path: Path) -> None:
@@ -41,6 +41,46 @@ def test_detects_external_credential_rotation(tmp_path: Path) -> None:
     s1 = mgr.login(api_key="key-1")
     assert mgr.has_changed_since(s1.fingerprint) is False
     mgr.login(api_key="key-2")
+    assert mgr.has_changed_since(s1.fingerprint) is True
+
+
+def test_fingerprint_uses_pbkdf2_is_deterministic_and_tracks_changes() -> None:
+    """Verify _compute_fingerprint uses PBKDF2-HMAC-SHA256 deterministically and detects changes."""
+    fp_a1 = _compute_fingerprint("env:key-alpha")
+    fp_a2 = _compute_fingerprint("env:key-alpha")
+    fp_b = _compute_fingerprint("env:key-beta")
+
+    assert fp_a1.startswith("pbkdf2-sha256:")
+    assert len(fp_a1.removeprefix("pbkdf2-sha256:")) == 64
+    assert fp_a1 == fp_a2
+    assert fp_a1 != fp_b
+
+    rec = {"authenticated": True, "api_key": "key-alpha", "generation": 1}
+    rec_with_fp = {**rec, "fingerprint": "ignored"}
+    assert _compute_fingerprint(rec) == _compute_fingerprint(rec_with_fp)
+    assert _compute_fingerprint(rec) != _compute_fingerprint({**rec, "api_key": "key-beta"})
+
+
+def test_env_api_key_fingerprint_change_detection(tmp_path: Path, monkeypatch: object) -> None:
+    """Verify env-var GEMINI_API_KEY status produces stable fingerprint and detects key rotation."""
+    import pytest
+
+    mp = monkeypatch
+    assert isinstance(mp, pytest.MonkeyPatch)
+    mp.setattr(Path, "home", lambda: tmp_path)
+    mp.delenv("AGY_ACP_AUTH_FILE", raising=False)
+    mp.setenv("GEMINI_API_KEY", "env-key-1")
+
+    mgr = AuthManager()
+    s1 = mgr.status()
+    assert s1.authenticated is True
+    assert s1.method == "api_key"
+    assert s1.fingerprint.startswith("pbkdf2-sha256:")
+    assert mgr.has_changed_since(s1.fingerprint) is False
+
+    mp.setenv("GEMINI_API_KEY", "env-key-2")
+    s2 = mgr.status()
+    assert s2.fingerprint != s1.fingerprint
     assert mgr.has_changed_since(s1.fingerprint) is True
 
 

@@ -141,13 +141,24 @@ def _default_auth_file() -> Path:
     return Path.home() / ".config" / "agy-acp" / "credentials.json"
 
 
+_FINGERPRINT_SALT = b"agy-acp:auth-fingerprint:v1"
+_FINGERPRINT_ITERATIONS = 600_000
+
+
 def _compute_fingerprint(record: dict[str, Any] | str) -> str:
     if isinstance(record, str):
-        digest = hashlib.sha256(record.encode("utf-8")).hexdigest()
-        return f"sha256:{digest}"
-    canonical = {k: v for k, v in record.items() if k != "fingerprint"}
-    digest = hashlib.sha256(json.dumps(canonical, sort_keys=True).encode("utf-8")).hexdigest()
-    return f"sha256:{digest}"
+        payload = record.encode("utf-8")
+    else:
+        canonical = {k: v for k, v in record.items() if k != "fingerprint"}
+        payload = json.dumps(canonical, sort_keys=True).encode("utf-8")
+    digest = hashlib.pbkdf2_hmac(
+        "sha256",
+        payload,
+        _FINGERPRINT_SALT,
+        _FINGERPRINT_ITERATIONS,
+        dklen=32,
+    ).hex()
+    return f"pbkdf2-sha256:{digest}"
 
 
 class AuthManager:
