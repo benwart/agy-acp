@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import atexit
 import contextlib
+import errno
 import hashlib
 import json
 import math
@@ -12,6 +13,7 @@ import os
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 from collections.abc import Awaitable, Callable, Coroutine, Iterable, Mapping, Sequence
@@ -43,6 +45,7 @@ from agy_acp.logic.tool_classifier import (
     _split_model_effort_suffix,
     build_scrubbed_subprocess_env,
     classify_tool_call_step,
+    list_agy_binary_candidates,
     resolve_agy_binary,
     resolve_model_for_effort,
     translate_mcp_server,
@@ -72,8 +75,188 @@ class AgyAcpError(RuntimeError):
     """Base error raised by `AgyAcpClientProvider`."""
 
 
+_CORRUPTION_SIGNAL_NAMES: frozenset[str] = frozenset(
+    {"SIGKILL", "SIGBUS", "SIGSEGV", "SIGILL", "SIGABRT"}
+)
+_EBADARCH_ERRNO: int = getattr(errno, "EBADARCH", 86)
+
+
+def _decode_signal_name(returncode: int) -> str:
+    """Decode a negative POSIX return code into its signal name."""
+    sig_num = -returncode
+    try:
+        return signal.Signals(sig_num).name
+    except ValueError:
+        return f"SIG{sig_num}"
+
+
+def _format_process_exit_status(returncode: int | None) -> str:
+    """Format a subprocess return code, decoding POSIX negative signal numbers."""
+    if returncode is None:
+        return "code=unknown"
+    if returncode < 0:
+        sig_num = -returncode
+        sig_name = _decode_signal_name(returncode)
+        return f"code={returncode}/{sig_name} (shell exit {128 + sig_num})"
+    return f"code={returncode}"
+
+
 class AgyAcpTransportError(AgyAcpError):
     """Raised when the `agy acp` subprocess exits unexpectedly or closes stdio."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        returncode: int | None = None,
+        bin_path: str | None = None,
+        os_errno: int | None = None,
+        failure_kind: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.returncode = returncode
+        self.bin_path = bin_path
+        self.os_errno = os_errno
+        self.failure_kind = failure_kind
+
+
+def _preflight_check_binary(bin_path: str) -> AgyAcpTransportError | None:
+    """Check an existing candidate binary file for 0-byte truncation or missing execute bits."""
+    path = Path(bin_path)
+    try:
+        if not path.is_file():
+            return None
+        file_size = path.stat().st_size
+    except OSError:
+        return None
+
+    if file_size == 0:
+        return AgyAcpTransportError(
+            f"agy binary at {bin_path} is empty (0-byte file)",
+            bin_path=bin_path,
+            failure_kind="empty_binary",
+        )
+    if os.name != "nt" and not os.access(bin_path, os.X_OK):
+        return AgyAcpTransportError(
+            f"agy binary at {bin_path} is not executable (Permission denied)",
+            bin_path=bin_path,
+            os_errno=errno.EACCES,
+            failure_kind="not_executable",
+        )
+    return None
+
+
+def _diagnose_binary_failure(err: AgyAcpTransportError) -> tuple[str | None, str | None]:
+    """Classify a transport error into `(category, short_cause)` for remediation guidance."""
+    if err.failure_kind == "empty_binary":
+        return "corrupted", "empty (0-byte) file"
+    if err.failure_kind == "not_executable" or err.os_errno == errno.EACCES:
+        return "permission", "not executable / permission denied"
+    if err.os_errno == errno.ENOEXEC:
+        return "corrupted", "Exec format error"
+    if err.os_errno == _EBADARCH_ERRNO or "bad cpu type" in str(err).lower():
+        return "corrupted", "Bad CPU type / incompatible architecture"
+    if err.os_errno == errno.ENOENT:
+        return "missing", "binary not found"
+    if err.returncode is not None and err.returncode < 0:
+        sig_name = _decode_signal_name(err.returncode)
+        if sig_name in _CORRUPTION_SIGNAL_NAMES:
+            return "corrupted", _format_process_exit_status(err.returncode)
+    return None, None
+
+
+def _format_binary_remediation_hint(
+    failures: Sequence[AgyAcpTransportError],
+    *,
+    is_pinned: bool,
+) -> str | None:
+    """Build an actionable remediation hint for corrupted, unusable, or missing `agy` binaries."""
+    category: str | None = None
+    primary_path: str | None = None
+    for err in failures:
+        diag_cat, _ = _diagnose_binary_failure(err)
+        if diag_cat is not None:
+            category = diag_cat
+            primary_path = err.bin_path
+            break
+    if category is None:
+        return None
+
+    target = primary_path or (failures[0].bin_path if failures else None) or "agy"
+    agy_bin_step = (
+        "update or unset AGY_BIN to point to a working agy binary"
+        if is_pinned
+        else "set AGY_BIN to a working agy binary"
+    )
+    if category == "corrupted":
+        return (
+            f"Hint: The agy binary at {target} may be corrupted, truncated, or rejected by OS "
+            f"code-signing/Gatekeeper. Reinstall agy, remove or replace {target}, "
+            f"or {agy_bin_step}."
+        )
+    if category == "permission":
+        return (
+            f"Hint: The agy binary at {target} is not executable (Permission denied). "
+            f"Run 'chmod +x {target}', reinstall agy, or {agy_bin_step}."
+        )
+    return f"Hint: The agy binary at {target} was not found. Reinstall agy or {agy_bin_step}."
+
+
+def _format_binary_failure_error(
+    failures: Sequence[AgyAcpTransportError],
+    *,
+    is_pinned: bool,
+) -> AgyAcpTransportError:
+    """Combine candidate failure details with an actionable remediation hint when applicable."""
+    primary = failures[0]
+    hint = _format_binary_remediation_hint(failures, is_pinned=is_pinned)
+    if len(failures) == 1:
+        base_msg = str(primary)
+    else:
+        combined = "; ".join(str(err) for err in failures)
+        base_msg = f"All agy CLI candidates failed: {combined}"
+    final_msg = f"{base_msg}. {hint}" if hint else base_msg
+    return AgyAcpTransportError(
+        final_msg,
+        returncode=primary.returncode,
+        bin_path=primary.bin_path,
+        os_errno=primary.os_errno,
+        failure_kind=primary.failure_kind,
+    )
+
+
+def _format_binary_fallback_warning(
+    failures: Sequence[AgyAcpTransportError],
+    *,
+    active_bin: str,
+) -> str:
+    """Build a concise user-facing warning when falling back from a broken primary `agy` binary."""
+    primary = failures[0]
+    failed_bin = primary.bin_path or "agy"
+    category, short_cause = _diagnose_binary_failure(primary)
+    if short_cause:
+        detail = short_cause
+        if category == "corrupted":
+            detail = (
+                f"{short_cause}; binary may be corrupted, truncated, "
+                "or rejected by OS code-signing/Gatekeeper"
+            )
+    elif primary.returncode is not None:
+        detail = _format_process_exit_status(primary.returncode)
+    else:
+        detail = str(primary)
+    return (
+        f"Warning: primary agy binary at {failed_bin} failed ({detail}); "
+        f"using fallback {active_bin}. "
+        f"Remove or reinstall {failed_bin} (or set AGY_BIN={active_bin}) to fix permanently."
+    )
+
+
+def _emit_stderr_warning(message: str) -> None:
+    """Write a user-facing warning line to `stderr` without touching JSON-RPC `stdout`."""
+    with contextlib.suppress(OSError):
+        sys.stderr.write(f"{message}\n")
+        sys.stderr.flush()
 
 
 class AgyAcpRpcError(AgyAcpError):
@@ -1054,6 +1237,7 @@ class _AcpSubprocessConnection:
         self._shutdown_event = anyio.Event()
         self._closed_event = anyio.Event()
         self._spawn_error: BaseException | None = None
+        self._close_error: AgyAcpTransportError | None = None
         self._closed = False
         self._stderr_tail: list[str] = []
         self._session_notif_sends: dict[str, MemoryObjectSendStream[dict[str, Any]]] = {}
@@ -1081,10 +1265,33 @@ class _AcpSubprocessConnection:
     def pid(self) -> int | None:
         return self._proc.pid if self._proc is not None else None
 
-    def _format_stderr_error(self, prefix: str) -> tuple[str, AgyAcpTransportError]:
+    def _format_stderr_error(
+        self,
+        prefix: str,
+        *,
+        returncode: int | None = None,
+    ) -> tuple[str, AgyAcpTransportError]:
         stderr_summary = "".join(self._stderr_tail[-20:]).strip()
         msg = f"{prefix}: {stderr_summary}" if stderr_summary else prefix
-        return stderr_summary, AgyAcpTransportError(msg)
+        return stderr_summary, AgyAcpTransportError(
+            msg,
+            returncode=returncode,
+            bin_path=self._bin_path,
+        )
+
+    def _build_closed_error(self, default_prefix: str) -> AgyAcpTransportError:
+        if self._close_error is not None:
+            return self._close_error
+        rc = self._proc.returncode if self._proc is not None else None
+        if rc is not None:
+            status = _format_process_exit_status(rc)
+            _, err = self._format_stderr_error(
+                f"agy acp exited ({self._bin_path}, {status})",
+                returncode=rc,
+            )
+            return err
+        _, err = self._format_stderr_error(f"{default_prefix} ({self._bin_path})")
+        return err
 
     async def start(self, *, supervisor_tg: anyio.abc.TaskGroup | None = None) -> None:
         """Spawn the supervisor actor task via `anyio` and await subprocess readiness."""
@@ -1138,7 +1345,10 @@ class _AcpSubprocessConnection:
     async def send_payload(self, payload: dict[str, Any]) -> None:
         """Serialize and write a single JSON-RPC line to child `stdin` under `anyio.Lock`."""
         if self.is_closed or self._proc is None or self._proc.stdin is None:
-            raise AgyAcpTransportError("agy acp stdin is closed")
+            if self._close_error is None and self._proc is not None:
+                with anyio.move_on_after(0.25):
+                    await self._closed_event.wait()
+            raise self._build_closed_error("agy acp stdin is closed")
         encoded = (json.dumps(payload, separators=(",", ":"), ensure_ascii=False) + "\n").encode(
             "utf-8"
         )
@@ -1151,7 +1361,16 @@ class _AcpSubprocessConnection:
             anyio.ClosedResourceError,
             OSError,
         ) as exc:
-            err = AgyAcpTransportError(f"agy acp stdin write failed: {exc}")
+            if self._close_error is None and self._proc is not None:
+                with anyio.move_on_after(0.25):
+                    await self._closed_event.wait()
+            if self._close_error is not None:
+                raise self._close_error from exc
+            err = AgyAcpTransportError(
+                f"agy acp stdin write failed ({self._bin_path}): {exc}",
+                returncode=self._proc.returncode if self._proc is not None else None,
+                bin_path=self._bin_path,
+            )
             self._fail_pending(err)
             self._shutdown_event.set()
             raise err from exc
@@ -1168,7 +1387,10 @@ class _AcpSubprocessConnection:
     ) -> dict[str, Any]:
         """Send a JSON-RPC 2.0 request and await its correlated response."""
         if self.is_closed:
-            raise AgyAcpTransportError("agy acp connection is closed")
+            if self._close_error is None and self._proc is not None:
+                with anyio.move_on_after(0.25):
+                    await self._closed_event.wait()
+            raise self._build_closed_error("agy acp connection is closed")
         self._next_id += 1
         req_id = self._next_id
         slot = _PendingRpc()
@@ -1219,6 +1441,14 @@ class _AcpSubprocessConnection:
 
     async def _actor_main(self) -> None:
         args = [self._bin_path, "acp", "--stdio", "--process-per-session", *self._extra_args]
+        preflight_err = _preflight_check_binary(self._bin_path)
+        if preflight_err is not None:
+            self._spawn_error = preflight_err
+            self._close_error = preflight_err
+            self._closed = True
+            self._ready_event.set()
+            self._closed_event.set()
+            return
         try:
             log_acp_event(
                 "agy_acp.spawn",
@@ -1237,7 +1467,13 @@ class _AcpSubprocessConnection:
             self._proc = proc
             get_telemetry(self._save_dir_or_db).record_backend_spawn()
         except BaseException as exc:
-            self._spawn_error = AgyAcpTransportError(f"Failed to spawn agy acp: {exc}")
+            os_errno = exc.errno if isinstance(exc, OSError) else None
+            self._spawn_error = AgyAcpTransportError(
+                f"Failed to spawn agy acp ({self._bin_path}): {exc}",
+                bin_path=self._bin_path,
+                os_errno=os_errno,
+            )
+            self._close_error = self._spawn_error
             self._closed = True
             self._ready_event.set()
             self._closed_event.set()
@@ -1253,12 +1489,21 @@ class _AcpSubprocessConnection:
                 with contextlib.suppress(Exception):
                     await proc.wait()
         except BaseException as exc:
-            self._fail_pending(AgyAcpTransportError(f"agy acp transport crashed: {exc}"))
+            crash_err = AgyAcpTransportError(
+                f"agy acp transport crashed ({self._bin_path}): {exc}",
+                returncode=proc.returncode,
+                bin_path=self._bin_path,
+            )
+            self._close_error = crash_err
+            self._fail_pending(crash_err)
         finally:
             await _terminate_process_group(proc)
+            status = _format_process_exit_status(proc.returncode)
             stderr_summary, exit_err = self._format_stderr_error(
-                f"agy acp exited (code={proc.returncode})"
+                f"agy acp exited ({self._bin_path}, {status})",
+                returncode=proc.returncode,
             )
+            self._close_error = exit_err
             self._fail_pending(exit_err)
             get_telemetry(self._save_dir_or_db).record_backend_exit(
                 returncode=proc.returncode if proc.returncode is not None else "unknown"
@@ -1266,6 +1511,7 @@ class _AcpSubprocessConnection:
             log_acp_event(
                 "agy_acp.exit",
                 save_dir_or_db=self._save_dir_or_db,
+                bin_path=self._bin_path,
                 returncode=proc.returncode,
                 stderr=stderr_summary,
             )
@@ -1318,8 +1564,9 @@ class _AcpSubprocessConnection:
             pass
         finally:
             self._close_all_session_queues()
-            _, eof_err = self._format_stderr_error("agy acp stdout closed unexpectedly")
-            self._fail_pending(eof_err)
+            if proc.returncode is None:
+                with anyio.move_on_after(0.25), contextlib.suppress(Exception):
+                    await proc.wait()
             self._shutdown_event.set()
 
     @staticmethod
@@ -1462,6 +1709,8 @@ class AgyAcpClientProvider:
         auth_timeout: float = DEFAULT_AUTH_TIMEOUT_SECONDS,
     ) -> None:
         self._explicit_bin = bin_path
+        self._resolved_bin_path: str | None = None
+        self._warned_fallback_bins: set[tuple[str, str]] = set()
         self._store = state_store or SqliteStateStoreProvider(save_dir)
         self._is_custom_store = self._store.db_path.parent != (Path.home() / ".config" / "agy-acp")
         self._base_gemini_dir = base_gemini_dir
@@ -1552,8 +1801,23 @@ class AgyAcpClientProvider:
 
     @property
     def bin_path(self) -> str:
-        """Resolve the `agy` CLI executable path dynamically."""
+        """Resolve the active `agy` CLI executable path dynamically."""
+        if self._resolved_bin_path and Path(self._resolved_bin_path).is_file():
+            return self._resolved_bin_path
         return resolve_agy_binary(self._explicit_bin)
+
+    def _ordered_binary_candidates(self) -> list[str]:
+        candidates = list_agy_binary_candidates(self._explicit_bin)
+        if (
+            self._resolved_bin_path
+            and self._resolved_bin_path in candidates
+            and candidates[0] != self._resolved_bin_path
+        ):
+            return [
+                self._resolved_bin_path,
+                *[c for c in candidates if c != self._resolved_bin_path],
+            ]
+        return candidates
 
     @property
     def worker_pid(self) -> int | None:
@@ -1674,27 +1938,76 @@ class AgyAcpClientProvider:
             child_env = build_scrubbed_subprocess_env()
             child_env.update(self._base_env)
             child_env.setdefault("AGY_ACP_STATE_DB", str(self._store.db_path))
-            conn = _AcpSubprocessConnection(
-                bin_path=self.bin_path,
-                env=child_env,
-                save_dir_or_db=self._store.db_path,
-                extra_args=extra_args,
-                profile_key=profile_key,
-                on_server_request=self._handle_server_request,
-                on_notification=self._handle_notification,
-                on_disconnect=self._on_connection_disconnect,
-                accept_notification=self._should_accept_notification,
-            )
-            await conn.start(supervisor_tg=self._supervisor_tg)
-            try:
-                init_res = await conn.request(
-                    "initialize",
-                    {"protocolVersion": 1, "clientCapabilities": {}},
-                    timeout=self._rpc_timeout,
+
+            candidates = self._ordered_binary_candidates()
+            failures: list[AgyAcpTransportError] = []
+            conn: _AcpSubprocessConnection | None = None
+            init_res: dict[str, Any] = {}
+
+            for idx, candidate_bin in enumerate(candidates):
+                attempt = _AcpSubprocessConnection(
+                    bin_path=candidate_bin,
+                    env=child_env,
+                    save_dir_or_db=self._store.db_path,
+                    extra_args=extra_args,
+                    profile_key=profile_key,
+                    on_server_request=self._handle_server_request,
+                    on_notification=self._handle_notification,
+                    on_disconnect=self._on_connection_disconnect,
+                    accept_notification=self._should_accept_notification,
                 )
-            except BaseException:
-                await conn.close()
-                raise
+                try:
+                    await attempt.start(supervisor_tg=self._supervisor_tg)
+                    init_res = await attempt.request(
+                        "initialize",
+                        {"protocolVersion": 1, "clientCapabilities": {}},
+                        timeout=self._rpc_timeout,
+                    )
+                except AgyAcpTransportError as exc:
+                    with contextlib.suppress(BaseException):
+                        await attempt.close()
+                    failures.append(exc)
+                    if idx + 1 < len(candidates):
+                        log_acp_event(
+                            "agy_acp.binary_fallback",
+                            save_dir_or_db=self._store.db_path,
+                            failed_bin=candidate_bin,
+                            next_bin=candidates[idx + 1],
+                            returncode=exc.returncode,
+                            error=str(exc),
+                        )
+                        continue
+                    break
+                except BaseException:
+                    with contextlib.suppress(BaseException):
+                        await attempt.close()
+                    raise
+                conn = attempt
+                self._resolved_bin_path = candidate_bin
+                if failures:
+                    failed_bin = failures[0].bin_path or candidates[0]
+                    warn_key = (failed_bin, candidate_bin)
+                    if warn_key not in self._warned_fallback_bins:
+                        self._warned_fallback_bins.add(warn_key)
+                        warning_msg = _format_binary_fallback_warning(
+                            failures,
+                            active_bin=candidate_bin,
+                        )
+                        _emit_stderr_warning(warning_msg)
+                        log_acp_event(
+                            "agy_acp.binary_fallback_active",
+                            save_dir_or_db=self._store.db_path,
+                            failed_bin=failed_bin,
+                            active_bin=candidate_bin,
+                            warning=warning_msg,
+                        )
+                break
+
+            if conn is None:
+                raise _format_binary_failure_error(
+                    failures,
+                    is_pinned=self.has_explicit_bin,
+                ) from failures[0]
             conn.initialized = True
             caps = init_res.get("agentCapabilities")
             caps_meta = caps.get("_meta") if isinstance(caps, Mapping) else None

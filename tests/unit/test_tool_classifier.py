@@ -23,6 +23,7 @@ from agy_acp.logic.tool_classifier import (
     _resolve_builtin_triple,
     _resolve_kiro_tool_identity,
     classify_tool_call_step,
+    list_agy_binary_candidates,
     resolve_agy_binary,
     resolve_model_for_effort,
     translate_mcp_server,
@@ -297,6 +298,7 @@ def test_resolve_agy_binary_and_resolve_model_for_effort(
     assert resolve_agy_binary() == "/usr/bin/agy"
 
     monkeypatch.setattr("agy_acp.logic.tool_classifier.shutil.which", lambda _: None)
+    monkeypatch.setattr("agy_acp.logic.tool_classifier._SYSTEM_AGY_BIN_DIRS", ())
     assert resolve_agy_binary() == "agy"
 
     # Model effort switching
@@ -312,6 +314,71 @@ def test_resolve_agy_binary_and_resolve_model_for_effort(
     assert "high" in VALID_EFFORTS
     assert "KIROCREW_SESSION_KEY" in PER_SESSION_MCP_ENV_KEYS
     assert len(FALLBACK_MODELS) >= 1
+
+
+def test_list_agy_binary_candidates_collects_and_dedupes_fallbacks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify fallback discovery across ~/.local/bin, PATH, ~/.gemini/bin, and system dirs."""
+    monkeypatch.delenv("AGY_BIN", raising=False)
+    monkeypatch.delenv("LOCALAPPDATA", raising=False)
+
+    fake_home = tmp_path / "home"
+    local_bin = fake_home / ".local" / "bin" / "agy"
+    gemini_bin = fake_home / ".gemini" / "bin" / "agy"
+    brew_dir = tmp_path / "opt" / "homebrew" / "bin"
+    brew_bin = brew_dir / "agy"
+    usr_local_dir = tmp_path / "usr" / "local" / "bin"
+    usr_local_bin = usr_local_dir / "agy"
+
+    for p in (local_bin, gemini_bin, brew_bin):
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("#!/bin/sh\n", encoding="utf-8")
+
+    # Symlink usr_local_bin -> brew_bin to verify realpath deduplication.
+    usr_local_dir.mkdir(parents=True, exist_ok=True)
+    usr_local_bin.symlink_to(brew_bin)
+
+    monkeypatch.setattr(Path, "home", staticmethod(lambda: fake_home))
+    monkeypatch.setattr("agy_acp.logic.tool_classifier.shutil.which", lambda _: str(local_bin))
+    monkeypatch.setattr(
+        "agy_acp.logic.tool_classifier._SYSTEM_AGY_BIN_DIRS",
+        (brew_dir, usr_local_dir),
+    )
+
+    candidates = list_agy_binary_candidates()
+    assert candidates == [str(local_bin), str(gemini_bin), str(brew_bin)]
+
+    # Explicit override pins only that binary without falling back to system installs.
+    explicit = tmp_path / "pinned-agy"
+    explicit.write_text("#!/bin/sh\n", encoding="utf-8")
+    assert list_agy_binary_candidates(explicit) == [str(explicit)]
+
+    # AGY_BIN env override also pins only that binary.
+    monkeypatch.setenv("AGY_BIN", str(explicit))
+    assert list_agy_binary_candidates() == [str(explicit)]
+
+
+def test_list_agy_binary_candidates_includes_windows_localappdata(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify Windows `%LOCALAPPDATA%\\agy\\bin\\agy.exe` fallback discovery."""
+    monkeypatch.delenv("AGY_BIN", raising=False)
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    local_appdata = tmp_path / "LocalAppData"
+    win_bin = local_appdata / "agy" / "bin" / "agy.exe"
+    win_bin.parent.mkdir(parents=True)
+    win_bin.write_text("exe", encoding="utf-8")
+
+    monkeypatch.setattr(Path, "home", staticmethod(lambda: fake_home))
+    monkeypatch.setenv("LOCALAPPDATA", str(local_appdata))
+    monkeypatch.setattr("agy_acp.logic.tool_classifier.shutil.which", lambda _: None)
+    monkeypatch.setattr("agy_acp.logic.tool_classifier._SYSTEM_AGY_BIN_DIRS", ())
+
+    assert list_agy_binary_candidates() == [str(win_bin)]
 
 
 def test_kas_tool_classification_table_and_task_commands() -> None:

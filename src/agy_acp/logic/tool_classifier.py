@@ -317,18 +317,68 @@ def _dedupe_mcp_servers(servers: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return unique
 
 
+_SYSTEM_AGY_BIN_DIRS: tuple[Path, ...] = (
+    Path("/opt/homebrew/bin"),
+    Path("/usr/local/bin"),
+    Path("/usr/bin"),
+)
+
+
+def _binary_dedupe_key(path: str) -> str:
+    candidate = Path(path)
+    if candidate.exists():
+        return os.path.realpath(path)
+    return path
+
+
+def list_agy_binary_candidates(explicit_bin: str | Path | None = None) -> list[str]:
+    """Return ordered, deduplicated `agy` CLI executable candidates.
+
+    An existing `explicit_bin` or `AGY_BIN` override pins a single candidate so callers
+    and tests never silently fall back to unrelated installations.
+    """
+    for pinned in (explicit_bin, os.environ.get("AGY_BIN")):
+        if pinned:
+            path = Path(pinned)
+            if path.is_file():
+                return [str(path)]
+
+    home = Path.home()
+    candidates: list[str] = []
+    seen_keys: set[str] = set()
+
+    def _add(raw_path: str | Path, *, require_file: bool = True) -> None:
+        path_str = str(raw_path)
+        if require_file and not Path(path_str).is_file():
+            return
+        key = _binary_dedupe_key(path_str)
+        if key not in seen_keys:
+            seen_keys.add(key)
+            candidates.append(path_str)
+
+    _add(home / ".local" / "bin" / "agy")
+    _add(home / ".local" / "bin" / "agy.exe")
+
+    which_path = shutil.which("agy")
+    if which_path:
+        _add(which_path, require_file=False)
+
+    _add(home / ".gemini" / "bin" / "agy")
+    _add(home / ".gemini" / "bin" / "agy.exe")
+
+    for sys_dir in _SYSTEM_AGY_BIN_DIRS:
+        _add(sys_dir / "agy")
+
+    local_appdata = os.environ.get("LOCALAPPDATA")
+    if local_appdata:
+        _add(Path(local_appdata) / "agy" / "bin" / "agy.exe")
+
+    return candidates or ["agy"]
+
+
 def resolve_agy_binary(explicit_bin: str | Path | None = None) -> str:
-    """Resolve the path to the `agy` CLI executable."""
-    for candidate in (
-        explicit_bin,
-        os.environ.get("AGY_BIN"),
-        Path.home() / ".local" / "bin" / "agy",
-    ):
-        if candidate:
-            path = Path(candidate)
-            if path.exists():
-                return str(path)
-    return shutil.which("agy") or "agy"
+    """Resolve the highest-priority `agy` CLI executable path."""
+    return list_agy_binary_candidates(explicit_bin)[0]
 
 
 def _split_model_effort_suffix(model: str | None) -> tuple[str, str] | None:

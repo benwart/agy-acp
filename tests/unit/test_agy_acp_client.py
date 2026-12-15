@@ -3860,3 +3860,440 @@ for raw in sys.stdin:
             await client.fork_backend_session(agy_session_id="agy-1", cwd=str(tmp_path))
         assert exc_info.value.code == -32601
         assert client.supports_session_fork is False
+
+
+async def test_immediate_sigkill_and_nonzero_exit_surface_exit_code_and_stderr(
+    tmp_path: Path,
+) -> None:
+    """Verify SIGKILL / non-zero exit reports binary path, exit code, signal, and stderr."""
+    import sys
+
+    from agy_acp.providers.agy_acp_client import AgyAcpTransportError
+
+    sigkill_agy = tmp_path / "sigkill-agy.py"
+    sigkill_agy.write_text(
+        f"#!{sys.executable}\nimport os, signal\nos.kill(os.getpid(), signal.SIGKILL)\n",
+        encoding="utf-8",
+    )
+    sigkill_agy.chmod(sigkill_agy.stat().st_mode | stat.S_IEXEC)
+
+    async with AgyAcpClientProvider(
+        bin_path=sigkill_agy,
+        state_store=SqliteStateStoreProvider(tmp_path / "sigkill-state"),
+    ) as client:
+        with pytest.raises(AgyAcpTransportError) as exc_info:
+            await client.create_backend_session(cwd=str(tmp_path))
+        err = exc_info.value
+        assert err.returncode == -9
+        assert err.bin_path == str(sigkill_agy)
+        assert str(sigkill_agy) in str(err)
+        assert "SIGKILL" in str(err)
+        assert "137" in str(err)
+
+    exit42_agy = tmp_path / "exit42-agy.py"
+    exit42_agy.write_text(
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        "sys.stderr.write('corrupt binary format\\n')\n"
+        "sys.stderr.flush()\n"
+        "sys.exit(42)\n",
+        encoding="utf-8",
+    )
+    exit42_agy.chmod(exit42_agy.stat().st_mode | stat.S_IEXEC)
+
+    async with AgyAcpClientProvider(
+        bin_path=exit42_agy,
+        state_store=SqliteStateStoreProvider(tmp_path / "exit42-state"),
+    ) as client:
+        with pytest.raises(AgyAcpTransportError) as exc_info:
+            await client.create_backend_session(cwd=str(tmp_path))
+        err = exc_info.value
+        assert err.returncode == 42
+        assert err.bin_path == str(exit42_agy)
+        assert "42" in str(err)
+        assert "corrupt binary format" in str(err)
+
+
+async def test_ensure_connection_falls_back_when_primary_agy_binary_crashes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify `_ensure_connection` falls back when primary `agy` binary crashes on startup."""
+    import sys
+
+    from agy_acp.providers.agy_acp_client import AgyAcpTransportError
+
+    broken_agy = tmp_path / "broken-agy.py"
+    broken_agy.write_text(
+        f"#!{sys.executable}\nimport os, signal\nos.kill(os.getpid(), signal.SIGKILL)\n",
+        encoding="utf-8",
+    )
+    broken_agy.chmod(broken_agy.stat().st_mode | stat.S_IEXEC)
+
+    working_agy = tmp_path / "working-agy.py"
+    working_agy.write_text(
+        f"""#!{sys.executable}
+import json, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    rid = req.get("id")
+    method = req.get("method")
+    if method == "initialize":
+        result = {{"protocolVersion": 1, "agentCapabilities": {{}}}}
+        resp = {{"jsonrpc": "2.0", "id": rid, "result": result}}
+    elif method == "session/new":
+        resp = {{"jsonrpc": "2.0", "id": rid, "result": {{"sessionId": "fallback-sid-1"}}}}
+    else:
+        resp = {{"jsonrpc": "2.0", "id": rid, "result": {{}}}}
+    sys.stdout.write(json.dumps(resp) + "\\n")
+    sys.stdout.flush()
+""",
+        encoding="utf-8",
+    )
+    working_agy.chmod(working_agy.stat().st_mode | stat.S_IEXEC)
+
+    monkeypatch.setattr(
+        "agy_acp.providers.agy_acp_client.list_agy_binary_candidates",
+        lambda explicit_bin=None: [str(broken_agy), str(working_agy)],
+    )
+
+    async with AgyAcpClientProvider(
+        state_store=SqliteStateStoreProvider(tmp_path / "fallback-ok-state"),
+    ) as client:
+        res = await client.create_backend_session(cwd=str(tmp_path))
+        assert res["agySessionId"] == "fallback-sid-1"
+        assert client.bin_path == str(working_agy)
+
+    # When all candidates fail, raise detailed AgyAcpTransportError covering both attempts.
+    broken_agy_2 = tmp_path / "broken-agy-2.py"
+    broken_agy_2.write_text(
+        f"#!{sys.executable}\nimport sys\nsys.stderr.write('second failed\\n')\nsys.exit(7)\n",
+        encoding="utf-8",
+    )
+    broken_agy_2.chmod(broken_agy_2.stat().st_mode | stat.S_IEXEC)
+
+    monkeypatch.setattr(
+        "agy_acp.providers.agy_acp_client.list_agy_binary_candidates",
+        lambda explicit_bin=None: [str(broken_agy), str(broken_agy_2)],
+    )
+    async with AgyAcpClientProvider(
+        state_store=SqliteStateStoreProvider(tmp_path / "fallback-all-fail-state"),
+    ) as client:
+        with pytest.raises(AgyAcpTransportError) as exc_info:
+            await client.create_backend_session(cwd=str(tmp_path))
+        msg = str(exc_info.value)
+        assert str(broken_agy) in msg
+        assert "SIGKILL" in msg
+        assert str(broken_agy_2) in msg
+        assert "second failed" in msg
+
+
+def _write_working_fake_agy(path: Path, *, session_id: str = "fallback-sid-1") -> Path:
+    import sys
+
+    path.write_text(
+        f"""#!{sys.executable}
+import json, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    rid = req.get("id")
+    method = req.get("method")
+    if method == "initialize":
+        result = {{"protocolVersion": 1, "agentCapabilities": {{}}}}
+        resp = {{"jsonrpc": "2.0", "id": rid, "result": result}}
+    elif method == "session/new":
+        resp = {{"jsonrpc": "2.0", "id": rid, "result": {{"sessionId": {session_id!r}}}}}
+    else:
+        resp = {{"jsonrpc": "2.0", "id": rid, "result": {{}}}}
+    sys.stdout.write(json.dumps(resp) + "\\n")
+    sys.stdout.flush()
+""",
+        encoding="utf-8",
+    )
+    path.chmod(path.stat().st_mode | stat.S_IEXEC)
+    return path
+
+
+@pytest.mark.parametrize(
+    "sig_name",
+    ["SIGKILL", "SIGBUS", "SIGSEGV", "SIGILL", "SIGABRT"],
+)
+async def test_corrupted_signal_failures_include_actionable_remediation_hint(
+    tmp_path: Path,
+    sig_name: str,
+) -> None:
+    """Verify fatal crash signals produce actionable corruption/reinstall remediation hints."""
+    import signal as signal_mod
+    import sys
+
+    from agy_acp.providers.agy_acp_client import AgyAcpTransportError
+
+    sig_val = getattr(signal_mod, sig_name)
+    bad_agy = tmp_path / f"{sig_name.lower()}-agy.py"
+    bad_agy.write_text(
+        f"#!{sys.executable}\nimport os, signal\nos.kill(os.getpid(), signal.{sig_name})\n",
+        encoding="utf-8",
+    )
+    bad_agy.chmod(bad_agy.stat().st_mode | stat.S_IEXEC)
+
+    async with AgyAcpClientProvider(
+        bin_path=bad_agy,
+        state_store=SqliteStateStoreProvider(tmp_path / f"{sig_name.lower()}-state"),
+    ) as client:
+        with pytest.raises(AgyAcpTransportError) as exc_info:
+            await client.create_backend_session(cwd=str(tmp_path))
+        err = exc_info.value
+        msg = str(err)
+        assert err.returncode == -int(sig_val)
+        assert str(bad_agy) in msg
+        assert sig_name in msg
+        assert "may be corrupted" in msg.lower()
+        assert "gatekeeper" in msg.lower()
+        assert "reinstall" in msg.lower()
+        assert "AGY_BIN" in msg
+
+
+async def test_spawn_oserror_falls_back_and_surfaces_remediation_when_all_fail(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify ENOEXEC/EACCES spawn OSErrors fall back and give actionable error if all fail."""
+    import errno
+
+    import anyio
+
+    from agy_acp.providers.agy_acp_client import AgyAcpTransportError
+
+    enoexec_bin = tmp_path / "enoexec-agy"
+    enoexec_bin.write_bytes(b"not-a-valid-macho-binary")
+    enoexec_bin.chmod(enoexec_bin.stat().st_mode | stat.S_IEXEC)
+
+    working_agy = _write_working_fake_agy(tmp_path / "working-agy.py", session_id="enoexec-fb")
+
+    real_open_process = anyio.open_process
+
+    async def _fake_open_process(command: list[str], *args: Any, **kwargs: Any) -> Any:
+        if command[0] == str(enoexec_bin):
+            raise OSError(errno.ENOEXEC, "Exec format error", command[0])
+        return await real_open_process(command, *args, **kwargs)
+
+    monkeypatch.setattr(anyio, "open_process", _fake_open_process)
+    monkeypatch.setattr(
+        "agy_acp.providers.agy_acp_client.list_agy_binary_candidates",
+        lambda explicit_bin=None: [str(enoexec_bin), str(working_agy)],
+    )
+
+    async with AgyAcpClientProvider(
+        state_store=SqliteStateStoreProvider(tmp_path / "enoexec-fb-state"),
+    ) as client:
+        res = await client.create_backend_session(cwd=str(tmp_path))
+        assert res["agySessionId"] == "enoexec-fb"
+        assert client.bin_path == str(working_agy)
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert str(enoexec_bin) in captured.err
+    assert str(working_agy) in captured.err
+    assert "exec format" in captured.err.lower()
+
+    # Now verify all-fail with ENOEXEC + EACCES produces actionable remediation hint.
+    eacces_bin = tmp_path / "eacces-agy"
+    eacces_bin.write_bytes(b"#!/bin/sh\n")
+    eacces_bin.chmod(eacces_bin.stat().st_mode | stat.S_IEXEC)
+
+    async def _fake_open_process_all_fail(command: list[str], *args: Any, **kwargs: Any) -> Any:
+        if command[0] == str(enoexec_bin):
+            raise OSError(errno.ENOEXEC, "Exec format error", command[0])
+        if command[0] == str(eacces_bin):
+            raise PermissionError(errno.EACCES, "Permission denied", command[0])
+        return await real_open_process(command, *args, **kwargs)
+
+    monkeypatch.setattr(anyio, "open_process", _fake_open_process_all_fail)
+    monkeypatch.setattr(
+        "agy_acp.providers.agy_acp_client.list_agy_binary_candidates",
+        lambda explicit_bin=None: [str(enoexec_bin), str(eacces_bin)],
+    )
+
+    async with AgyAcpClientProvider(
+        state_store=SqliteStateStoreProvider(tmp_path / "oserror-all-fail-state"),
+    ) as client:
+        with pytest.raises(AgyAcpTransportError) as exc_info:
+            await client.create_backend_session(cwd=str(tmp_path))
+        msg = str(exc_info.value)
+        assert str(enoexec_bin) in msg
+        assert str(eacces_bin) in msg
+        assert "may be corrupted" in msg.lower()
+        assert "reinstall" in msg.lower()
+        assert "AGY_BIN" in msg
+
+    # Verify Bad CPU type / EBADARCH and FileNotFoundError also produce actionable hints.
+    bad_arch_bin = tmp_path / "bad-arch-agy"
+    bad_arch_bin.write_bytes(b"fake-x86-binary")
+    bad_arch_bin.chmod(0o755)
+    missing_bin = tmp_path / "missing-agy"
+
+    async def _fake_open_process_bad_arch(command: list[str], *args: Any, **kwargs: Any) -> Any:
+        if command[0] == str(bad_arch_bin):
+            raise OSError(getattr(errno, "EBADARCH", 86), "Bad CPU type in executable", command[0])
+        if command[0] == str(missing_bin):
+            raise FileNotFoundError(errno.ENOENT, "No such file or directory", command[0])
+        return await real_open_process(command, *args, **kwargs)
+
+    monkeypatch.setattr(anyio, "open_process", _fake_open_process_bad_arch)
+    monkeypatch.setattr(
+        "agy_acp.providers.agy_acp_client.list_agy_binary_candidates",
+        lambda explicit_bin=None: [str(bad_arch_bin)],
+    )
+    async with AgyAcpClientProvider(
+        state_store=SqliteStateStoreProvider(tmp_path / "bad-arch-state"),
+    ) as client:
+        with pytest.raises(AgyAcpTransportError) as exc_info:
+            await client.create_backend_session(cwd=str(tmp_path))
+        msg = str(exc_info.value)
+        assert "bad cpu type" in msg.lower()
+        assert "may be corrupted" in msg.lower()
+        assert "AGY_BIN" in msg
+
+    monkeypatch.setattr(
+        "agy_acp.providers.agy_acp_client.list_agy_binary_candidates",
+        lambda explicit_bin=None: [str(missing_bin)],
+    )
+    async with AgyAcpClientProvider(
+        state_store=SqliteStateStoreProvider(tmp_path / "missing-bin-state"),
+    ) as client:
+        with pytest.raises(AgyAcpTransportError) as exc_info:
+            await client.create_backend_session(cwd=str(tmp_path))
+        msg = str(exc_info.value)
+        assert "not found" in msg.lower()
+        assert "reinstall" in msg.lower()
+        assert "AGY_BIN" in msg
+
+
+async def test_empty_and_non_executable_candidates_fall_back_and_report_remediation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify 0-byte and non-executable candidates fall back cleanly and report clear reasons."""
+    from agy_acp.providers.agy_acp_client import AgyAcpTransportError
+
+    empty_agy = tmp_path / "empty-agy"
+    empty_agy.write_bytes(b"")
+    empty_agy.chmod(0o755)
+
+    noexec_agy = tmp_path / "noexec-agy"
+    noexec_agy.write_text("#!/bin/sh\necho hi\n", encoding="utf-8")
+    noexec_agy.chmod(0o644)
+
+    working_agy = _write_working_fake_agy(tmp_path / "working-agy.py", session_id="preflight-fb")
+
+    monkeypatch.setattr(
+        "agy_acp.providers.agy_acp_client.list_agy_binary_candidates",
+        lambda explicit_bin=None: [str(empty_agy), str(noexec_agy), str(working_agy)],
+    )
+
+    async with AgyAcpClientProvider(
+        state_store=SqliteStateStoreProvider(tmp_path / "preflight-fb-state"),
+    ) as client:
+        res = await client.create_backend_session(cwd=str(tmp_path))
+        assert res["agySessionId"] == "preflight-fb"
+        assert client.bin_path == str(working_agy)
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert str(empty_agy) in captured.err
+    assert "0-byte" in captured.err.lower() or "empty" in captured.err.lower()
+    assert str(working_agy) in captured.err
+
+    # When only empty + non-executable exist, error names both and includes remediation hint.
+    monkeypatch.setattr(
+        "agy_acp.providers.agy_acp_client.list_agy_binary_candidates",
+        lambda explicit_bin=None: [str(empty_agy), str(noexec_agy)],
+    )
+    async with AgyAcpClientProvider(
+        state_store=SqliteStateStoreProvider(tmp_path / "preflight-all-fail-state"),
+    ) as client:
+        with pytest.raises(AgyAcpTransportError) as exc_info:
+            await client.create_backend_session(cwd=str(tmp_path))
+        msg = str(exc_info.value)
+        assert str(empty_agy) in msg
+        assert str(noexec_agy) in msg
+        assert "empty" in msg.lower() or "0-byte" in msg.lower()
+        assert "not executable" in msg.lower() or "permission" in msg.lower()
+        assert "reinstall" in msg.lower()
+        assert "AGY_BIN" in msg
+
+
+async def test_successful_fallback_emits_onetime_stderr_warning_without_touching_stdout(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify fallback emits a one-time stderr warning with broken/fallback paths and guidance."""
+    import sys
+
+    broken_agy = tmp_path / "broken-primary.py"
+    broken_agy.write_text(
+        f"#!{sys.executable}\nimport os, signal\nos.kill(os.getpid(), signal.SIGKILL)\n",
+        encoding="utf-8",
+    )
+    broken_agy.chmod(broken_agy.stat().st_mode | stat.S_IEXEC)
+
+    working_agy = _write_working_fake_agy(tmp_path / "working-fallback.py", session_id="warn-sid")
+
+    monkeypatch.setattr(
+        "agy_acp.providers.agy_acp_client.list_agy_binary_candidates",
+        lambda explicit_bin=None: [str(broken_agy), str(working_agy)],
+    )
+
+    async with AgyAcpClientProvider(
+        state_store=SqliteStateStoreProvider(tmp_path / "onetime-warn-state"),
+    ) as client:
+        await client.create_backend_session(cwd=str(tmp_path))
+        first = capsys.readouterr()
+        assert first.out == ""
+        assert str(broken_agy) in first.err
+        assert str(working_agy) in first.err
+        assert "SIGKILL" in first.err
+        assert "reinstall" in first.err.lower() or "remove" in first.err.lower()
+
+        # Force reconnect; fallback warning should not be emitted a second time.
+        await client._close_profile_connection("")
+        client._resolved_bin_path = None
+        await client.create_backend_session(cwd=str(tmp_path))
+        second = capsys.readouterr()
+        assert second.out == ""
+        assert second.err == ""
+
+
+async def test_pinned_agy_bin_does_not_fall_back_and_mentions_agy_bin_remediation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify pinned AGY_BIN / explicit bin_path never falls back and suggests AGY_BIN fix."""
+    from agy_acp.providers.agy_acp_client import AgyAcpTransportError
+
+    pinned_empty = tmp_path / "pinned-empty-agy"
+    pinned_empty.write_bytes(b"")
+    pinned_empty.chmod(0o755)
+
+    working_agy = _write_working_fake_agy(tmp_path / "other-working-agy.py")
+    monkeypatch.setattr("agy_acp.logic.tool_classifier.shutil.which", lambda _: str(working_agy))
+    monkeypatch.setenv("AGY_BIN", str(pinned_empty))
+
+    async with AgyAcpClientProvider(
+        state_store=SqliteStateStoreProvider(tmp_path / "pinned-env-state"),
+    ) as client:
+        with pytest.raises(AgyAcpTransportError) as exc_info:
+            await client.create_backend_session(cwd=str(tmp_path))
+        msg = str(exc_info.value)
+        assert str(pinned_empty) in msg
+        assert str(working_agy) not in msg
+        assert "AGY_BIN" in msg
+        assert "reinstall" in msg.lower() or "replace" in msg.lower()
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == ""
