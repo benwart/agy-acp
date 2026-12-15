@@ -1,3 +1,10 @@
+## [1.14.5](https://github.com/benwart/agy-acp/compare/v1.14.4...v1.14.5) (2026-12-15)
+
+### Bug Fixes
+
+* **compat:** sync kiro-cli 3.10.3 compat version ([e87e29d](https://github.com/benwart/agy-acp/commit/e87e29dd6b5b1d450016fcc2ecee330d25bb90a8))
+* **compat:** sync kiro-cli 3.10.3 compat version ([#38](https://github.com/benwart/agy-acp/issues/38)) ([dd2289b](https://github.com/benwart/agy-acp/commit/dd2289b338a381fe1972464f1ef044f85d42973b))
+
 ## [1.14.4](https://github.com/benwart/agy-acp/compare/v1.14.3...v1.14.4) (2026-12-12)
 
 ### Bug Fixes
