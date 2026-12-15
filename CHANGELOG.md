@@ -1,3 +1,10 @@
+## [1.14.6](https://github.com/benwart/agy-acp/compare/v1.14.5...v1.14.6) (2026-12-15)
+
+### Bug Fixes
+
+* **client:** fall back and surface guidance on corrupted agy binaries ([a1891bc](https://github.com/benwart/agy-acp/commit/a1891bc223fa24e16778fc27868463586580f100))
+* **client:** fall back and surface guidance on corrupted agy binaries ([#39](https://github.com/benwart/agy-acp/issues/39)) ([e5162e4](https://github.com/benwart/agy-acp/commit/e5162e4d849cd0aea5f6986bb84ef04786ba229b))
+
 ## [1.14.5](https://github.com/benwart/agy-acp/compare/v1.14.4...v1.14.5) (2026-12-15)
 
 ### Bug Fixes
