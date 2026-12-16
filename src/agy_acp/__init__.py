@@ -5,4 +5,4 @@ from __future__ import annotations
 __all__ = ["KIRO_CLI_COMPAT_VERSION", "__version__"]
 
 __version__ = "1.14.6"
-KIRO_CLI_COMPAT_VERSION: str = "3.10.3"
+KIRO_CLI_COMPAT_VERSION: str = "3.11.0"
