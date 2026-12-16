@@ -1,3 +1,10 @@
+## [1.15.0](https://github.com/benwart/agy-acp/compare/v1.14.6...v1.15.0) (2026-12-16)
+
+### Features
+
+* **compat:** sync kiro-cli 3.11.0 compat version and chat --workspace-trust flag ([32dbb87](https://github.com/benwart/agy-acp/commit/32dbb8782fe03e36133237734f898e673aa290a4))
+* **compat:** sync kiro-cli 3.11.0 compat version and chat --workspace-trust flag ([#40](https://github.com/benwart/agy-acp/issues/40)) ([6a848b4](https://github.com/benwart/agy-acp/commit/6a848b4182489958c9624919d2c5908cd10d0d99))
+
 ## [1.14.6](https://github.com/benwart/agy-acp/compare/v1.14.5...v1.14.6) (2026-12-15)
 
 ### Bug Fixes
