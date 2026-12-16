@@ -20,13 +20,13 @@ def test_cli_scaffold_help_and_version(capsys: pytest.CaptureFixture[str]) -> No
         (Path(__file__).resolve().parents[2] / "pyproject.toml").read_text(encoding="utf-8")
     )
     assert __version__ == pyproject["project"]["version"]
-    assert KIRO_CLI_COMPAT_VERSION == "3.10.3"
+    assert KIRO_CLI_COMPAT_VERSION == "3.11.0"
     app(["--version"], result_action="return_value")
     version_out = capsys.readouterr().out.strip()
     assert f"{__version__} kiro-cli {KIRO_CLI_COMPAT_VERSION}" in version_out
     last_token = version_out.split()[-1]
     major, minor, patch = (int(part) for part in last_token.split(".")[:3])
-    assert (major, minor, patch) >= (3, 10, 3)
+    assert (major, minor, patch) >= (3, 11, 0)
 
     app(["--help"], result_action="return_value")
     root_help = capsys.readouterr().out
@@ -61,7 +61,7 @@ def test_update_command_refreshes_wrapper_mtime(
     assert rc == 0
     out = capsys.readouterr().out
     assert __version__ in out
-    assert "3.10.3" in out
+    assert "3.11.0" in out
     assert fake_bin.stat().st_mtime > 1_700_000_000
 
 
@@ -176,22 +176,27 @@ async def test_workspace_trust_flag_validation_and_help(
     with pytest.raises(ValueError, match="bogus"):
         normalize_workspace_trust("bogus")
 
-    app(["acp", "--help"], result_action="return_value")
-    help_text = capsys.readouterr().out
-    assert "--workspace-trust" in help_text
-    assert "trusted" in help_text
-    assert "untrusted" in help_text
+    for help_cmd in (["acp", "--help"], ["chat", "--help"]):
+        app(help_cmd, result_action="return_value")
+        help_text = capsys.readouterr().out
+        assert "--workspace-trust" in help_text
+        assert "trusted" in help_text
+        assert "untrusted" in help_text
 
     assert await serve_default(workspace_trust="trusted", save_dir=tmp_path) == 0
     assert await acp_serve_cmd.default(workspace_trust="untrusted", save_dir=tmp_path) == 0
 
-    with pytest.raises(SystemExit) as cli_exc:
-        app(
-            ["acp", "--workspace-trust", "bogus", "--save-dir", str(tmp_path)],
-            result_action="return_int_as_exit_code_else_zero",
-        )
-    assert cli_exc.value.code == 2
-    assert "bogus" in capsys.readouterr().err
+    for invalid_cmd in (
+        ["acp", "--workspace-trust", "bogus", "--save-dir", str(tmp_path)],
+        ["chat", "--workspace-trust", "bogus", "--no-interactive", "/usage"],
+    ):
+        with pytest.raises(SystemExit) as cli_exc:
+            app(
+                invalid_cmd,
+                result_action="return_int_as_exit_code_else_zero",
+            )
+        assert cli_exc.value.code == 2
+        assert "bogus" in capsys.readouterr().err
 
 
 async def test_default_effort_and_asbx_kiro_env_snapshot(
