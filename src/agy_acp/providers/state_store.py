@@ -3,14 +3,26 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import json
 import os
 import sqlite3
+import threading
 import time
 from collections.abc import Generator, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
+
+try:
+    import msvcrt
+except ImportError:  # pragma: no cover - POSIX
+    msvcrt = None  # type: ignore[assignment]
 
 MODELS_CACHE_TTL_SECONDS: float = 86_400.0
 TIER_CACHE_TTL_SECONDS: float = 86_400.0
@@ -20,6 +32,95 @@ _ACCOUNT_TIER_KV_KEY: str = "account_tier"
 _QUOTA_GROUPS_KV_KEY: str = "quota_groups"
 _QUOTA_CREDITS_KV_KEY: str = "quota_credits"
 _QUOTA_BURN_STATE_KV_KEY: str = "quota_burn_state"
+_OAUTH_INTERACTIVE_LATCH_KV_KEY: str = "oauth_interactive_latch"
+_OAUTH_PROMPT_LOCK_FILENAME: str = "oauth_prompt.lock"
+_FALSY_ENV_VALUES: frozenset[str] = frozenset({"0", "false", "no", "off"})
+_TRUTHY_ENV_VALUES: frozenset[str] = frozenset({"1", "true", "yes", "on"})
+_FALLBACK_LOCK_GUARD = threading.Lock()
+_FALLBACK_HELD_LOCKS: set[Path] = set()
+
+
+def is_auto_oauth_disabled(env: Mapping[str, str] | None = None) -> bool:
+    """Return True when automatic browser OAuth prompts are disabled via env vars."""
+    auto_auth = (
+        env.get("AGY_ACP_AUTO_AUTH")
+        if env is not None and "AGY_ACP_AUTO_AUTH" in env
+        else os.environ.get("AGY_ACP_AUTO_AUTH")
+    )
+    if auto_auth is not None and str(auto_auth).strip().lower() in _FALSY_ENV_VALUES:
+        return True
+    no_browser = (
+        env.get("AGY_ACP_NO_BROWSER_AUTH")
+        if env is not None and "AGY_ACP_NO_BROWSER_AUTH" in env
+        else os.environ.get("AGY_ACP_NO_BROWSER_AUTH")
+    )
+    return no_browser is not None and str(no_browser).strip().lower() in _TRUTHY_ENV_VALUES
+
+
+def _try_acquire_file_lock(lock_path: Path) -> tuple[bool, int | None]:
+    """Attempt a non-blocking exclusive OS lock on `lock_path`; return `(acquired, fd)`."""
+    if fcntl is not None:
+        lock_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            os.close(fd)
+            if exc.errno in (errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK):
+                return False, None
+            raise
+        with contextlib.suppress(OSError):
+            os.ftruncate(fd, 0)
+            os.write(fd, f"{os.getpid()}\n".encode("ascii"))
+        return True, fd
+    if msvcrt is not None:  # pragma: no cover - Windows fallback
+        locking_fn = getattr(msvcrt, "locking", None)
+        lk_nblck = getattr(msvcrt, "LK_NBLCK", None)
+        if callable(locking_fn) and lk_nblck is not None:
+            lock_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                os.lseek(fd, 0, os.SEEK_SET)
+                locking_fn(fd, lk_nblck, 1)
+            except OSError:
+                os.close(fd)
+                return False, None
+            return True, fd
+    resolved = lock_path.resolve()  # pragma: no cover - non-POSIX/non-Windows fallback
+    with _FALLBACK_LOCK_GUARD:
+        if resolved in _FALLBACK_HELD_LOCKS:
+            return False, None
+        _FALLBACK_HELD_LOCKS.add(resolved)
+    return True, None
+
+
+def _release_file_lock(fd: int | None, lock_path: Path) -> None:
+    """Release an OS lock acquired via `_try_acquire_file_lock`."""
+    if fcntl is not None:
+        if fd is not None:
+            try:
+                with contextlib.suppress(OSError):
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+        return
+    if msvcrt is not None:  # pragma: no cover - Windows fallback
+        locking_fn = getattr(msvcrt, "locking", None)
+        lk_unlck = getattr(msvcrt, "LK_UNLCK", None)
+        if fd is not None:
+            try:
+                if callable(locking_fn) and lk_unlck is not None:
+                    with contextlib.suppress(OSError):
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        locking_fn(fd, lk_unlck, 1)
+            finally:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+        return
+    resolved = lock_path.resolve()  # pragma: no cover - non-POSIX/non-Windows fallback
+    with _FALLBACK_LOCK_GUARD:
+        _FALLBACK_HELD_LOCKS.discard(resolved)
 
 
 def _is_cache_timestamp_expired(raw_updated_at: Any, *, max_age_seconds: float) -> bool:
@@ -766,6 +867,67 @@ class SqliteStateStoreProvider:
         if row is None:
             return None
         return json.loads(row["value_json"])
+
+    def delete_kv(self, key: str) -> bool:
+        """Delete `key` from `kv_state` if present; return True if a row was removed."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM kv_state WHERE key = ?",
+                (key,),
+            ).fetchone()
+            if row is None:
+                return False
+            cur = conn.execute("DELETE FROM kv_state WHERE key = ?", (key,))
+            return cur.rowcount > 0
+
+    @property
+    def oauth_prompt_lock_path(self) -> Path:
+        """Return the cross-process lock file path guarding interactive OAuth browser prompts."""
+        return self._db_path.parent / _OAUTH_PROMPT_LOCK_FILENAME
+
+    @contextlib.contextmanager
+    def oauth_prompt_lock(self) -> Generator[bool]:
+        """Acquire a non-blocking cross-process lock for interactive OAuth prompts."""
+        lock_path = self.oauth_prompt_lock_path
+        acquired, fd = _try_acquire_file_lock(lock_path)
+        try:
+            yield acquired
+        finally:
+            if acquired:
+                _release_file_lock(fd, lock_path)
+
+    def is_oauth_prompt_locked(self) -> bool:
+        """Return True if another process or client currently holds `oauth_prompt.lock`."""
+        if not self.oauth_prompt_lock_path.exists():
+            return False
+        with self.oauth_prompt_lock() as acquired:
+            return not acquired
+
+    def save_auth_latch(
+        self,
+        *,
+        reason: str,
+        pid: int | None = None,
+    ) -> dict[str, Any]:
+        """Persist a cross-process auth-failure latch in `kv_state`."""
+        payload: dict[str, Any] = {
+            "failed_at": datetime.now(UTC).isoformat(),
+            "reason": str(reason).strip(),
+            "pid": int(pid) if pid is not None else os.getpid(),
+        }
+        self.set_kv(_OAUTH_INTERACTIVE_LATCH_KV_KEY, payload)
+        return payload
+
+    def load_auth_latch(self) -> dict[str, Any] | None:
+        """Return the persisted cross-process auth-failure latch if active, else `None`."""
+        raw = self.get_kv(_OAUTH_INTERACTIVE_LATCH_KV_KEY)
+        if not isinstance(raw, Mapping):
+            return None
+        return dict(raw)
+
+    def clear_auth_latch(self) -> bool:
+        """Clear any persisted cross-process auth-failure latch from `kv_state`."""
+        return self.delete_kv(_OAUTH_INTERACTIVE_LATCH_KV_KEY)
 
     def save_tier(self, tier: Mapping[str, Any] | None) -> dict[str, str] | None:
         """Persist normalized Antigravity plan tier metadata in `kv_state`."""

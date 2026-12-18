@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
+
+import pytest
 
 from agy_acp.logic.quota_tracker import QuotaTracker
 from agy_acp.providers.quota_provider import QuotaProvider
@@ -1540,3 +1543,47 @@ async def test_quota_and_tier_probes_suppress_interactive_browser_popups(
     assert len(records) == 2
     assert records[0]["ssh"] == "agy-acp-noninteractive"
     assert records[1]["ssh"] == "agy-acp-noninteractive"
+
+
+async def test_run_agy_acp_tier_json_skips_authenticate_when_latched_locked_or_disabled(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify `quota_provider` skips `agy acp` tier auth when latched, locked, or opted out."""
+    import stat
+
+    from agy_acp.providers.quota_provider import QuotaProvider, run_agy_acp_tier_json
+    from agy_acp.providers.state_store import SqliteStateStoreProvider
+
+    invoked_marker = tmp_path / "tier_probe_invoked"
+    fake_agy = tmp_path / "fake-agy-tier-guard"
+    fake_agy.write_text(
+        "#!/usr/bin/env python3\n"
+        f"open({str(invoked_marker)!r}, 'a', encoding='utf-8').write('called\\n')\n",
+        encoding="utf-8",
+    )
+    fake_agy.chmod(fake_agy.stat().st_mode | stat.S_IEXEC)
+
+    store = SqliteStateStoreProvider(tmp_path / "quota-auth-guard.db")
+    monkeypatch.setenv("AGY_ACP_STATE_DB", str(store.db_path))
+
+    # 1. Persistent auth latch active
+    store.save_auth_latch(reason="timed out")
+    assert await run_agy_acp_tier_json(agy_bin=fake_agy) is None
+    assert await QuotaProvider(agy_bin=fake_agy, state_store=store).fetch_tier() is None
+    store.clear_auth_latch()
+
+    # 2. Cross-process oauth_prompt.lock held
+    with store.oauth_prompt_lock() as acquired:
+        assert acquired is True
+        assert await run_agy_acp_tier_json(agy_bin=fake_agy, state_store=store) is None
+
+    # 3. Opt-out env vars
+    monkeypatch.setenv("AGY_ACP_AUTO_AUTH", "0")
+    assert await run_agy_acp_tier_json(agy_bin=fake_agy, state_store=store) is None
+    monkeypatch.delenv("AGY_ACP_AUTO_AUTH", raising=False)
+
+    monkeypatch.setenv("AGY_ACP_NO_BROWSER_AUTH", "1")
+    assert await run_agy_acp_tier_json(agy_bin=fake_agy, state_store=store) is None
+
+    assert not invoked_marker.exists()

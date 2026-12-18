@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import json
 import shutil
+import sqlite3
 import subprocess
 import tempfile
 import time
@@ -16,6 +17,11 @@ import anyio
 from anyio.streams.buffered import BufferedByteReceiveStream
 
 from agy_acp.logic.tool_classifier import build_scrubbed_subprocess_env, resolve_agy_binary
+from agy_acp.providers.state_store import (
+    SqliteStateStoreProvider,
+    is_auto_oauth_disabled,
+    resolve_state_db_path,
+)
 from agy_acp.providers.telemetry import get_telemetry
 
 DEFAULT_QUOTA_RPC_TIMEOUT_SECONDS: float = 6.0
@@ -142,12 +148,34 @@ def _supports_tier_capability(init_res: Mapping[str, Any]) -> bool:
     return isinstance(top_agy, Mapping) and bool(top_agy.get("tier"))
 
 
+def _should_skip_tier_auth_probe(
+    state_store: SqliteStateStoreProvider | None = None,
+) -> bool:
+    """Return True when background tier probes must not call `authenticate(oauth-personal)`."""
+    if is_auto_oauth_disabled():
+        return True
+    store = state_store
+    if store is None:
+        db_path = resolve_state_db_path()
+        lock_path = db_path.parent / "oauth_prompt.lock"
+        if not db_path.exists() and not lock_path.exists():
+            return False
+        with contextlib.suppress(OSError, sqlite3.Error):
+            store = SqliteStateStoreProvider(db_path)
+    if store is None:
+        return False
+    return store.load_auth_latch() is not None or store.is_oauth_prompt_locked()
+
+
 async def run_agy_acp_tier_json(
     *,
     agy_bin: str | Path | None = None,
     timeout: float = DEFAULT_QUOTA_RPC_TIMEOUT_SECONDS,
+    state_store: SqliteStateStoreProvider | None = None,
 ) -> dict[str, str] | None:
     """Probe `agy acp --stdio` via `initialize` + `authenticate` for `_meta.antigravity.tier`."""
+    if _should_skip_tier_auth_probe(state_store):
+        return None
     bin_path = resolve_agy_binary(agy_bin)
     try:
         with _isolated_quota_gemini_dir() as tmp_gemini_dir:
@@ -233,10 +261,12 @@ class QuotaProvider:
         cli_provider: Any | None = None,
         agy_bin: str | Path | None = None,
         timeout: float = DEFAULT_QUOTA_RPC_TIMEOUT_SECONDS,
+        state_store: SqliteStateStoreProvider | None = None,
     ) -> None:
         self._cli = cli_provider
         self._agy_bin = agy_bin
         self._timeout = timeout
+        self._state_store = state_store
 
     async def _run_slash(self, command: str) -> dict[str, Any]:
         if self._cli is not None:
@@ -358,5 +388,8 @@ class QuotaProvider:
                     }
             return None
         if type(self) is QuotaProvider:
-            return await run_agy_acp_tier_json(agy_bin=self._agy_bin)
+            return await run_agy_acp_tier_json(
+                agy_bin=self._agy_bin,
+                state_store=self._state_store,
+            )
         return None
