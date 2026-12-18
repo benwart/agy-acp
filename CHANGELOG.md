@@ -1,3 +1,10 @@
+## [1.15.3](https://github.com/benwart/agy-acp/compare/v1.15.2...v1.15.3) (2026-12-18)
+
+### Bug Fixes
+
+* **auth:** prevent cross-process OAuth browser tab storm on expired login ([c58cb77](https://github.com/benwart/agy-acp/commit/c58cb77fa13d1b500034df00574fa91030a985d1))
+* **auth:** prevent cross-process OAuth browser tab storm on expired login ([#44](https://github.com/benwart/agy-acp/issues/44)) ([db0bb3f](https://github.com/benwart/agy-acp/commit/db0bb3ff160b183c3633cdcbcb565a24faf2dc0e))
+
 ## [1.15.2](https://github.com/benwart/agy-acp/compare/v1.15.1...v1.15.2) (2026-12-17)
 
 ### Bug Fixes
