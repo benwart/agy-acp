@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
+import sqlite3
 import sys
 from pathlib import Path
 
 import anyio
 
 from agy_acp.logic.auth_manager import AuthManager
+from agy_acp.providers.state_store import SqliteStateStoreProvider
 
 
 async def default(
@@ -24,6 +27,8 @@ async def default(
 ) -> int:
     """Log in to Google Antigravity SDK via browser OAuth, API key, or Vertex ADC."""
     await anyio.sleep(0)
+    with contextlib.suppress(OSError, sqlite3.Error):
+        SqliteStateStoreProvider().clear_auth_latch()
     mgr = AuthManager(auth_file=auth_file)
     use_oauth_browser = oauth or (api_key is None and not vertex)
     if use_oauth_browser:

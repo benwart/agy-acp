@@ -3659,6 +3659,259 @@ async def test_auth_required_failure_propagates_and_avoids_duplicate_browser_pro
     assert methods.count("authenticate") == 1
 
 
+async def test_cross_process_lock_contention_fails_fast_without_duplicate_browser_prompt(
+    tmp_path: Path,
+) -> None:
+    """Verify second client fails fast while first holds `oauth_prompt.lock`."""
+    from agy_acp.logic.acp_dispatcher import _classify_turn_error_type
+    from agy_acp.providers.agy_acp_client import AgyAcpRpcError
+
+    script, log_file = _write_fake_auth_recovery_agy(
+        tmp_path,
+        auth_succeeds=True,
+        auth_delay_seconds=0.5,
+    )
+    db_path = tmp_path / "shared-lock-state" / "state.db"
+    first_started = anyio.Event()
+    second_error: list[AgyAcpRpcError] = []
+
+    async with (
+        AgyAcpClientProvider(
+            bin_path=script,
+            state_store=SqliteStateStoreProvider(db_path),
+            auth_timeout=5.0,
+        ) as client_a,
+        AgyAcpClientProvider(
+            bin_path=script,
+            state_store=SqliteStateStoreProvider(db_path),
+            auth_timeout=5.0,
+        ) as client_b,
+    ):
+
+        async def _run_first() -> None:
+            first_started.set()
+            await client_a.create_backend_session(cwd=str(tmp_path))
+
+        async def _run_second() -> None:
+            await first_started.wait()
+            # Wait until client_a holds oauth_prompt.lock
+            store = SqliteStateStoreProvider(db_path)
+            deadline = anyio.current_time() + 2.0
+            while not store.is_oauth_prompt_locked() and anyio.current_time() < deadline:
+                await anyio.sleep(0.01)
+            assert store.is_oauth_prompt_locked() is True
+            with pytest.raises(AgyAcpRpcError) as exc_info:
+                await client_b.create_backend_session(cwd=str(tmp_path))
+            second_error.append(exc_info.value)
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(_run_first)
+            tg.start_soon(_run_second)
+
+    assert len(second_error) == 1
+    assert second_error[0].code == -32000
+    assert "Authentication required" in str(second_error[0])
+    assert "already in progress" in str(second_error[0])
+    assert _classify_turn_error_type(str(second_error[0])) == "SignInRequiredError"
+
+    methods = [
+        json.loads(line)["method"]
+        for line in log_file.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert methods.count("authenticate") == 1
+
+
+async def test_persistent_auth_latch_blocks_fresh_clients_and_autoclears_on_external_login(
+    tmp_path: Path,
+) -> None:
+    """Verify failed `authenticate` latches across fresh clients and auto-clears on RPC success."""
+    from agy_acp.logic.acp_dispatcher import _classify_turn_error_type
+    from agy_acp.providers.agy_acp_client import AgyAcpRpcError
+
+    log_file = tmp_path / "external-login.jsonl"
+    external_auth_flag = tmp_path / "external_signed_in"
+    script = tmp_path / "fake-agy-external-login"
+    script.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, os, sys\n"
+        f"LOG = {str(log_file)!r}\n"
+        f"FLAG = {str(external_auth_flag)!r}\n"
+        "def emit(obj):\n"
+        "    sys.stdout.write(json.dumps(obj) + '\\n')\n"
+        "    sys.stdout.flush()\n"
+        "for line in sys.stdin:\n"
+        "    if not line.strip(): continue\n"
+        "    msg = json.loads(line)\n"
+        "    mid = msg.get('id')\n"
+        "    method = msg.get('method')\n"
+        "    with open(LOG, 'a', encoding='utf-8') as fh:\n"
+        "        fh.write(json.dumps({'method': method}) + '\\n')\n"
+        "    if method == 'initialize':\n"
+        "        emit({'jsonrpc': '2.0', 'id': mid, 'result': {\n"
+        "            'protocolVersion': 1,\n"
+        "            'agentCapabilities': {'_meta': {'antigravity': {'tier': True}}},\n"
+        "        }})\n"
+        "    elif method == 'authenticate':\n"
+        "        emit({'jsonrpc': '2.0', 'id': mid, 'error': {\n"
+        "            'code': -32000, 'message': 'browser sign-in timed out'\n"
+        "        }})\n"
+        "    elif method == 'session/new':\n"
+        "        if not os.path.exists(FLAG):\n"
+        "            emit({'jsonrpc': '2.0', 'id': mid, 'error': {\n"
+        "                'code': -32000, 'message': 'Authentication required'\n"
+        "            }})\n"
+        "            continue\n"
+        "        emit({'jsonrpc': '2.0', 'id': mid, 'result': {\n"
+        "            'sessionId': 'agy-recovered-sid',\n"
+        "            'models': {'currentModelId': 'gemini-4-neon-medium', 'availableModels': []},\n"
+        "            'configOptions': [],\n"
+        "        }})\n"
+        "    elif method in ('session/set_config_option', 'session/set_model', 'session/close'):\n"
+        "        emit({'jsonrpc': '2.0', 'id': mid, 'result': {'configOptions': []}})\n",
+        encoding="utf-8",
+    )
+    script.chmod(script.stat().st_mode | stat.S_IEXEC)
+
+    db_path = tmp_path / "latch-state" / "state.db"
+
+    # 1. First client triggers authenticate once, fails, and persists latch in SQLite
+    async with AgyAcpClientProvider(
+        bin_path=script,
+        state_store=SqliteStateStoreProvider(db_path),
+        auth_timeout=5.0,
+    ) as client1:
+        with pytest.raises(AgyAcpRpcError, match="Authentication required"):
+            await client1.create_backend_session(cwd=str(tmp_path))
+
+    latch = SqliteStateStoreProvider(db_path).load_auth_latch()
+    assert latch is not None
+    assert "browser sign-in timed out" in latch["reason"]
+
+    # 2. Brand new client pointing at same DB fails fast without calling authenticate again
+    async with AgyAcpClientProvider(
+        bin_path=script,
+        state_store=SqliteStateStoreProvider(db_path),
+        auth_timeout=5.0,
+    ) as client2:
+        with pytest.raises(AgyAcpRpcError) as exc_info:
+            await client2.create_backend_session(cwd=str(tmp_path))
+        assert exc_info.value.code == -32000
+        assert "Authentication required" in str(exc_info.value)
+        assert "agy login" in str(exc_info.value)
+        assert _classify_turn_error_type(str(exc_info.value)) == "SignInRequiredError"
+
+        # 3. User signs back in externally; normal RPC succeeds and auto-clears the latch
+        external_auth_flag.write_text("ok", encoding="utf-8")
+        info = await client2.create_backend_session(cwd=str(tmp_path))
+        assert info["agySessionId"] == "agy-recovered-sid"
+
+    assert SqliteStateStoreProvider(db_path).load_auth_latch() is None
+    methods = [
+        json.loads(line)["method"]
+        for line in log_file.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert methods.count("authenticate") == 1
+
+
+async def test_explicit_clear_auth_latch_and_cli_login_reset_latch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify `clear_auth_latch()` and `agy-acp auth login` clear persisted auth latch."""
+    from agy_acp.commands.auth.login import default as auth_login_cmd
+
+    db_path = tmp_path / "clear-latch.db"
+    monkeypatch.setenv("AGY_ACP_STATE_DB", str(db_path))
+    store = SqliteStateStoreProvider(db_path)
+
+    store.save_auth_latch(reason="timed out")
+    assert store.load_auth_latch() is not None
+
+    client = AgyAcpClientProvider(state_store=store)
+    assert client.clear_auth_latch() is True
+    assert store.load_auth_latch() is None
+
+    # Re-latch and verify explicit `agy-acp auth login` clears it
+    store.save_auth_latch(reason="timed out again")
+    assert store.load_auth_latch() is not None
+    rc = await auth_login_cmd(
+        api_key="test-key",
+        auth_file=tmp_path / "creds.json",
+        format="json",
+    )
+    assert rc == 0
+    assert store.load_auth_latch() is None
+
+
+@pytest.mark.parametrize(
+    ("env_key", "env_val"),
+    [
+        ("AGY_ACP_AUTO_AUTH", "0"),
+        ("AGY_ACP_NO_BROWSER_AUTH", "1"),
+    ],
+)
+async def test_auto_auth_opt_out_env_skips_browser_oauth_and_discover_tier(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    env_key: str,
+    env_val: str,
+) -> None:
+    """Verify `AGY_ACP_AUTO_AUTH=0` and `AGY_ACP_NO_BROWSER_AUTH=1` skip browser OAuth."""
+    from agy_acp.logic.acp_dispatcher import _classify_turn_error_type
+    from agy_acp.providers.agy_acp_client import AgyAcpRpcError
+
+    monkeypatch.setenv(env_key, env_val)
+    script, log_file = _write_fake_auth_recovery_agy(tmp_path, auth_succeeds=True)
+    store = SqliteStateStoreProvider(tmp_path / f"opt-out-{env_key}")
+
+    async with AgyAcpClientProvider(
+        bin_path=script,
+        state_store=store,
+        auth_timeout=5.0,
+    ) as client:
+        assert await client.discover_tier(refresh=True) is None
+        with pytest.raises(AgyAcpRpcError) as exc_info:
+            await client.create_backend_session(cwd=str(tmp_path))
+        assert exc_info.value.code == -32000
+        assert "Authentication required" in str(exc_info.value)
+        assert "agy login" in str(exc_info.value)
+        assert _classify_turn_error_type(str(exc_info.value)) == "SignInRequiredError"
+
+    methods = [
+        json.loads(line)["method"]
+        for line in log_file.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert methods.count("authenticate") == 0
+
+
+async def test_discover_tier_skips_authenticate_when_latched_or_locked(
+    tmp_path: Path,
+) -> None:
+    """Verify `discover_tier()` never triggers `authenticate` when latched or lock-held."""
+    script, log_file = _write_fake_auth_recovery_agy(tmp_path, auth_succeeds=True)
+    store = SqliteStateStoreProvider(tmp_path / "discover-tier-guard")
+
+    async with AgyAcpClientProvider(
+        bin_path=script,
+        state_store=store,
+        auth_timeout=5.0,
+    ) as client:
+        # 1. Latched
+        store.save_auth_latch(reason="timed out")
+        assert await client.discover_tier(refresh=True) is None
+        store.clear_auth_latch()
+
+        # 2. Lock held by another process/instance
+        with store.oauth_prompt_lock() as acquired:
+            assert acquired is True
+            assert await client.discover_tier(refresh=True) is None
+
+    assert not log_file.exists()
+
+
 def test_extract_supports_session_fork_variants() -> None:
     """Verify `_extract_supports_session_fork` handles camelCase, snake_case, dict/bool, absent."""
     from agy_acp.providers.agy_acp_client import _extract_supports_session_fork

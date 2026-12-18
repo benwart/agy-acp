@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from agy_acp.providers.state_store import SqliteStateStoreProvider
 
 
@@ -402,3 +404,51 @@ def test_sqlite_default_session_model_is_neon_medium(tmp_path: Path) -> None:
     loaded = store.get_session("sess-default-model")
     assert loaded is not None
     assert loaded["model"] == "gemini-4-neon-medium"
+
+
+def test_sqlite_auth_latch_and_oauth_prompt_lock_roundtrip(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify cross-process auth latch persistence, OS file lock contention, and env opt-out."""
+    from agy_acp.providers.state_store import is_auto_oauth_disabled
+
+    db_path = tmp_path / "auth_gate.db"
+    store_a = SqliteStateStoreProvider(db_path)
+    store_b = SqliteStateStoreProvider(db_path)
+
+    assert store_a.load_auth_latch() is None
+    assert store_a.clear_auth_latch() is False
+    assert store_a.is_oauth_prompt_locked() is False
+
+    saved = store_a.save_auth_latch(reason="timed out", pid=4242)
+    assert saved["reason"] == "timed out"
+    assert saved["pid"] == 4242
+    assert saved["failed_at"]
+
+    loaded_b = store_b.load_auth_latch()
+    assert loaded_b == saved
+    assert store_b.clear_auth_latch() is True
+    assert store_a.load_auth_latch() is None
+
+    # Non-blocking exclusive lock blocks a second handle to the same state dir
+    with store_a.oauth_prompt_lock() as acquired_a:
+        assert acquired_a is True
+        assert store_b.is_oauth_prompt_locked() is True
+        with store_b.oauth_prompt_lock() as acquired_b:
+            assert acquired_b is False
+    assert store_b.is_oauth_prompt_locked() is False
+    with store_b.oauth_prompt_lock() as acquired_after:
+        assert acquired_after is True
+
+    # Env var opt-out checks
+    monkeypatch.delenv("AGY_ACP_AUTO_AUTH", raising=False)
+    monkeypatch.delenv("AGY_ACP_NO_BROWSER_AUTH", raising=False)
+    assert is_auto_oauth_disabled() is False
+    assert is_auto_oauth_disabled({"AGY_ACP_AUTO_AUTH": "0"}) is True
+    assert is_auto_oauth_disabled({"AGY_ACP_NO_BROWSER_AUTH": "1"}) is True
+    monkeypatch.setenv("AGY_ACP_AUTO_AUTH", "0")
+    assert is_auto_oauth_disabled() is True
+    monkeypatch.delenv("AGY_ACP_AUTO_AUTH", raising=False)
+    monkeypatch.setenv("AGY_ACP_NO_BROWSER_AUTH", "true")
+    assert is_auto_oauth_disabled() is True

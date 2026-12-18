@@ -52,7 +52,7 @@ from agy_acp.logic.tool_classifier import (
 )
 from agy_acp.logic.wire.base import DEFAULT_MODEL_ID, synthesize_task_command
 from agy_acp.providers.acp_logger import log_acp_event, redact_sensitive_data
-from agy_acp.providers.state_store import SqliteStateStoreProvider
+from agy_acp.providers.state_store import SqliteStateStoreProvider, is_auto_oauth_disabled
 from agy_acp.providers.telemetry import get_telemetry
 
 _NATIVE_SUBAGENT_TOOLS: frozenset[str] = frozenset(
@@ -276,6 +276,7 @@ _TRANSIENT_SESSION_NEW_MARKERS: tuple[str, ...] = (
 )
 DEFAULT_AUTH_TIMEOUT_SECONDS: float = 180.0
 _AUTH_FAILURE_COOLDOWN_SECONDS: float = 15.0
+_AUTH_REMEDIATION_HINT: str = "Run 'agy login' or 'agy-acp login' to sign back in."
 _AUTH_REQUIRED_MARKERS: tuple[str, ...] = (
     "authentication required",
     "unauthenticated",
@@ -297,6 +298,20 @@ def _is_auth_required_error(exc: AgyAcpRpcError) -> bool:
     """Return True when `exc` indicates `agy acp` requires interactive sign-in."""
     haystack = f"{exc.rpc_message} {exc.data or ''}".lower()
     return exc.code == -32000 or any(marker in haystack for marker in _AUTH_REQUIRED_MARKERS)
+
+
+def _enrich_auth_required_error(
+    orig: AgyAcpRpcError,
+    auth_exc: BaseException,
+) -> AgyAcpRpcError:
+    """Preserve `-32000: Authentication required` while surfacing fast-fail / remediation info."""
+    detail = str(auth_exc).strip()
+    base_msg = orig.rpc_message.strip() or "Authentication required"
+    if detail and detail.lower() not in base_msg.lower():
+        combined = f"{base_msg}: {detail}"
+    else:
+        combined = base_msg
+    return AgyAcpRpcError(orig.code, combined, data=orig.data)
 
 
 def _unlink_temp_files(paths: Iterable[Path]) -> None:
@@ -2029,6 +2044,19 @@ class AgyAcpClientProvider:
             with contextlib.suppress(BaseException):
                 await conn.close()
 
+    def clear_auth_latch(self) -> bool:
+        """Clear in-memory auth cooldown and any persisted cross-process auth-failure latch."""
+        self._last_auth_failure_at = None
+        return self._store.clear_auth_latch()
+
+    def _should_skip_background_auth(self) -> bool:
+        """Return True when background probes must not trigger `authenticate(oauth-personal)`."""
+        return (
+            is_auto_oauth_disabled(self._base_env)
+            or self._store.load_auth_latch() is not None
+            or self._store.is_oauth_prompt_locked()
+        )
+
     async def authenticate_oauth_personal(
         self,
         *,
@@ -2036,44 +2064,85 @@ class AgyAcpClientProvider:
         lazy_mcp_config: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Run single-flight `authenticate(oauth-personal)` via `agy acp` loopback browser OAuth."""
+        if is_auto_oauth_disabled(self._base_env):
+            log_acp_event(
+                "agy_acp.authenticate_skipped_disabled",
+                save_dir_or_db=self._save_dir_or_db,
+            )
+            raise AgyAcpError(
+                "SignInRequiredError: Automatic browser OAuth is disabled; "
+                f"{_AUTH_REMEDIATION_HINT}"
+            )
+
         seen_generation = self._auth_generation
         async with self._auth_lock:
             if self._auth_generation > seen_generation:
                 return {}
+            if self._store.load_auth_latch() is not None:
+                log_acp_event(
+                    "agy_acp.authenticate_skipped_latched",
+                    save_dir_or_db=self._save_dir_or_db,
+                )
+                raise AgyAcpError(
+                    "SignInRequiredError: Previous interactive sign-in failed or timed out; "
+                    f"skipping duplicate browser prompt. {_AUTH_REMEDIATION_HINT}"
+                )
             if (
                 self._last_auth_failure_at is not None
                 and (time.monotonic() - self._last_auth_failure_at) < _AUTH_FAILURE_COOLDOWN_SECONDS
             ):
                 raise AgyAcpError(
-                    "Interactive authentication recently failed; skipping duplicate browser prompt"
+                    "SignInRequiredError: Interactive authentication recently failed; "
+                    f"skipping duplicate browser prompt. {_AUTH_REMEDIATION_HINT}"
                 )
-            conn = await self._ensure_connection(
-                profile_key=profile_key,
-                lazy_mcp_config=lazy_mcp_config,
-            )
-            try:
-                res = await conn.request(
-                    "authenticate",
-                    {"methodId": "oauth-personal"},
-                    timeout=self._auth_timeout,
+
+            with self._store.oauth_prompt_lock() as acquired:
+                if not acquired:
+                    log_acp_event(
+                        "agy_acp.authenticate_skipped_locked",
+                        save_dir_or_db=self._save_dir_or_db,
+                    )
+                    raise AgyAcpError(
+                        "SignInRequiredError: Interactive sign-in is already in progress in "
+                        "another agy-acp process; skipping duplicate browser prompt."
+                    )
+                if self._store.load_auth_latch() is not None:
+                    log_acp_event(
+                        "agy_acp.authenticate_skipped_latched",
+                        save_dir_or_db=self._save_dir_or_db,
+                    )
+                    raise AgyAcpError(
+                        "SignInRequiredError: Previous interactive sign-in failed or timed out; "
+                        f"skipping duplicate browser prompt. {_AUTH_REMEDIATION_HINT}"
+                    )
+                conn = await self._ensure_connection(
+                    profile_key=profile_key,
+                    lazy_mcp_config=lazy_mcp_config,
                 )
-            except (AgyAcpError, OSError, TimeoutError) as exc:
-                self._last_auth_failure_at = time.monotonic()
+                try:
+                    res = await conn.request(
+                        "authenticate",
+                        {"methodId": "oauth-personal"},
+                        timeout=self._auth_timeout,
+                    )
+                except (AgyAcpError, OSError, TimeoutError) as exc:
+                    self._last_auth_failure_at = time.monotonic()
+                    self._store.save_auth_latch(reason=str(exc))
+                    log_acp_event(
+                        "agy_acp.authenticate_failed",
+                        save_dir_or_db=self._save_dir_or_db,
+                        error=str(exc),
+                    )
+                    raise
+                self._auth_generation += 1
+                self.clear_auth_latch()
+                self._cache_tier(self._extract_tier(res))
                 log_acp_event(
-                    "agy_acp.authenticate_failed",
+                    "agy_acp.authenticate_ok",
                     save_dir_or_db=self._save_dir_or_db,
-                    error=str(exc),
+                    generation=self._auth_generation,
                 )
-                raise
-            self._auth_generation += 1
-            self._last_auth_failure_at = None
-            self._cache_tier(self._extract_tier(res))
-            log_acp_event(
-                "agy_acp.authenticate_ok",
-                save_dir_or_db=self._save_dir_or_db,
-                generation=self._auth_generation,
-            )
-            return res
+                return res
 
     async def _rpc_with_reconnect(
         self,
@@ -2092,7 +2161,9 @@ class AgyAcpClientProvider:
             lazy_mcp_config=lazy_mcp_config,
         )
         try:
-            return conn, await conn.request(method, params, timeout=timeout)
+            res = await conn.request(method, params, timeout=timeout)
+            self.clear_auth_latch()
+            return conn, res
         except AgyAcpRpcError as exc:
             if (
                 not retry_on_auth_required
@@ -2105,13 +2176,15 @@ class AgyAcpClientProvider:
                     profile_key=profile_key,
                     lazy_mcp_config=lazy_mcp_config,
                 )
-            except AgyAcpError, OSError, TimeoutError:
-                raise exc from None
+            except (AgyAcpError, OSError, TimeoutError) as auth_exc:
+                raise _enrich_auth_required_error(exc, auth_exc) from None
             conn = await self._ensure_connection(
                 profile_key=profile_key,
                 lazy_mcp_config=lazy_mcp_config,
             )
-            return conn, await conn.request(method, params, timeout=timeout)
+            res = await conn.request(method, params, timeout=timeout)
+            self.clear_auth_latch()
+            return conn, res
         except (AgyAcpTransportError, TimeoutError) as exc:
             is_timeout = isinstance(exc, TimeoutError)
             if is_timeout:
@@ -2128,7 +2201,9 @@ class AgyAcpClientProvider:
                 profile_key=profile_key,
                 lazy_mcp_config=lazy_mcp_config,
             )
-            return conn, await conn.request(method, params, timeout=timeout)
+            res = await conn.request(method, params, timeout=timeout)
+            self.clear_auth_latch()
+            return conn, res
 
     def _cache_models(self, raw_models: Any) -> list[dict[str, str]]:
         models = _normalize_discovered_models(raw_models)
@@ -2154,6 +2229,9 @@ class AgyAcpClientProvider:
                 return stored
             if self._is_custom_store and not self.has_explicit_bin and self._conn is None:
                 return None
+
+        if self._should_skip_background_auth():
+            return self._store.load_tier(max_age_seconds=None)
 
         with contextlib.suppress(AgyAcpError, OSError, TimeoutError):
             conn = await self._ensure_connection()
@@ -3337,15 +3415,15 @@ class AgyAcpClientProvider:
                 prompt_res: dict[str, Any] = {}
                 transport_failed: AgyAcpTransportError | None = None
                 try:
-                    prompt_res = (
-                        {"stopReason": "cancelled"}
-                        if sid in self._cancelled_sessions
-                        else await conn.request(
+                    if sid in self._cancelled_sessions:
+                        prompt_res = {"stopReason": "cancelled"}
+                    else:
+                        prompt_res = await conn.request(
                             "session/prompt",
                             {"sessionId": resolved_agy_sid, "prompt": current_blocks},
                             timeout=None,
                         )
-                    )
+                        self.clear_auth_latch()
                 except AgyAcpTransportError as exc:
                     transport_failed = exc
                 except AgyAcpRpcError as exc:

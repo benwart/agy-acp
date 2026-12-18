@@ -199,7 +199,7 @@ class QuotaTracker:
             if state_store is not None
             else (SqliteStateStoreProvider() if provider is None else None)
         )
-        self._provider = provider or QuotaProvider()
+        self._provider = provider or QuotaProvider(state_store=self._store)
         self._cached_tier: dict[str, str] | None = None
         self._tier_probed: bool = False
         self._cached_quota_groups: list[dict[str, Any]] | None = None
