@@ -1,3 +1,10 @@
+## [1.16.1](https://github.com/benwart/agy-acp/compare/v1.16.0...v1.16.1) (2026-12-22)
+
+### Bug Fixes
+
+* **tests:** adapt installed KiroCrew contract tests for 0.17.0-rc.4+ ([db24e37](https://github.com/benwart/agy-acp/commit/db24e37e562757dbc61736f7c6851e7821cc704b))
+* **tests:** adapt installed KiroCrew contract tests for 0.17.0-rc.4+ ([#47](https://github.com/benwart/agy-acp/issues/47)) ([f200744](https://github.com/benwart/agy-acp/commit/f2007443c70ce55783c01682fe420479417fa816))
+
 ## [1.16.0](https://github.com/benwart/agy-acp/compare/v1.15.5...v1.16.0) (2026-12-22)
 
 ### Features
