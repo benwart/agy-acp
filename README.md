@@ -20,6 +20,7 @@ pre-commit install
 ## CLI Structure
 
 - `agy-acp serve` / `agy-acp acp serve`: Start ACP JSON-RPC 2.0 server over stdio (`--agent-engine v2` default Kiro ACP wire; `--agent-engine v3` KAS wire).
+- `agy-acp kas-shim install | status | uninstall`: Install, inspect, or remove a KiroCrew `0.17.0-rc.4+` KAS engine bundle shim (`~/.kiro/crew/engines/kas/<pin>/`) routing KiroCrew's bundled KAS spawn to `agy-acp acp --agent-engine kas`. Pass `--watch` on macOS to install a `LaunchAgent` (`com.agy-acp.kas-shim`) that re-installs the shim automatically whenever `KiroCrew.app` updates: `agy-acp kas-shim install --watch`.
 - `agy-acp acp validate-gate | logs`: Validate KiroCrew tool-gate markers or inspect/tail/clear ACP diagnostic logs.
 - `agy-acp chat`: Non-interactive model listing (`--list-models`), `/usage` inspection, and one-shot prompt execution over `AgyAcpClientProvider`.
 - `agy-acp agent validate`: Validate `.kiro/agents` JSON and Markdown custom agent specifications.

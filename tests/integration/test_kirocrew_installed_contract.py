@@ -1506,3 +1506,63 @@ async def test_installed_kirocrew_3_7_0_approve_for_me_invariants(
         assert kas_afm.classifier_approved(tc_frame["params"]["update"]) is False
     finally:
         await mgr.close()
+
+
+def test_installed_kirocrew_kas_bundle_loads_agy_acp_shim(
+    installed_contract: InstalledKiroCrewContract,
+    tmp_path: Path,
+) -> None:
+    """Verify `kiro_crew.acp.kas_bundle.installed_bundle` loads a shim built by `kas-shim`."""
+    import importlib
+    import subprocess
+
+    from agy_acp.cli import app
+
+    pkg_dir = _resolve_kirocrew_pkg_dir()
+    site_packages = str(pkg_dir.parent)
+    if site_packages not in sys.path:
+        sys.path.append(site_packages)
+
+    kas_bundle = importlib.import_module("kiro_crew.acp.kas_bundle")
+    kas_transport = importlib.import_module("kiro_crew.acp.kas_transport")
+
+    pin = installed_contract.kas_pin_version
+    marker = tmp_path / "spawned_args.json"
+    fake_agy = tmp_path / "agy-acp"
+    fake_agy.write_text(
+        f"#!{sys.executable}\n"
+        "import json, sys\n"
+        f"open({str(marker)!r}, 'w').write(json.dumps(sys.argv[1:]))\n",
+        encoding="utf-8",
+    )
+    fake_agy.chmod(0o755)
+
+    shim_root = tmp_path / "engines" / "kas"
+    rc = int(
+        app(
+            [
+                "kas-shim",
+                "install",
+                "--version",
+                pin,
+                "--root",
+                str(shim_root),
+                "--agy-acp-bin",
+                str(fake_agy),
+            ],
+            result_action="return_int_as_exit_code_else_zero",
+        )
+    )
+    assert rc == 0
+
+    bundle = kas_bundle.installed_bundle(root=shim_root, version=pin)
+    assert bundle is not None, f"installed_bundle returned None for shim at {shim_root / pin}"
+    assert bundle.version == pin
+    assert bundle.node_version == ""
+    assert bundle.node_bin == shim_root / pin / "launcher.sh"
+    assert bundle.acp_server == shim_root / pin / "acp-server.js"
+
+    argv = kas_transport.build_kas_bundle_argv(str(bundle.node_bin), str(bundle.acp_server))
+    proc = subprocess.run(argv, capture_output=True, check=False)
+    assert proc.returncode == 0, proc.stderr.decode("utf-8", errors="replace")
+    assert json.loads(marker.read_text(encoding="utf-8")) == ["acp", "--agent-engine", "kas"]
