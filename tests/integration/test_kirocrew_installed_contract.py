@@ -169,6 +169,8 @@ def installed_contract() -> InstalledKiroCrewContract:
     kiro_cli_vals = _extract_module_literals(pkg / "kiro_cli.py")
     kas_pin_vals = _extract_module_literals(pkg / "acp" / "kas_pin.py")
     kas_feat_vals = _extract_module_literals(pkg / "acp" / "kas_engine_features.py")
+    kas_prompt_path = pkg / "acp" / "kas_engine_prompt.py"
+    kas_prompt_vals = _extract_module_literals(kas_prompt_path) if kas_prompt_path.is_file() else {}
     kas_refusal_vals = _extract_module_literals(pkg / "acp" / "kas_engine_refusal.py")
     kas_transport_vals = _extract_module_literals(pkg / "acp" / "kas_transport.py")
     kas_wire_vals = _extract_module_literals(pkg / "acp" / "kas_wire.py")
@@ -186,18 +188,23 @@ def installed_contract() -> InstalledKiroCrewContract:
         ),
         "SPEC_PERMISSIONS_MIN_VERSION": tuple(kiro_cli_vals["SPEC_PERMISSIONS_MIN_VERSION"]),
         "MANDATORY_MCPS_DROP_MIN_VERSION": tuple(kiro_cli_vals["MANDATORY_MCPS_DROP_MIN_VERSION"]),
-        "KAS_AGENT_PROMPT_MIN_KIRO_CLI": tuple(kas_harness_vals["KAS_AGENT_PROMPT_MIN_KIRO_CLI"]),
-        "KAS_AUTH_CLIENT_MIN_KIRO_CLI": tuple(kiro_cli_vals["KAS_AUTH_CLIENT_MIN_KIRO_CLI"]),
         "STANDALONE_KIRO_CLI_MIN_VERSION": tuple(kiro_cli_vals["STANDALONE_KIRO_CLI_MIN_VERSION"]),
         "KAS_SPEC_PERMISSIONS_MIN_ENGINE_VERSION": tuple(
             kas_pin_vals["KAS_SPEC_PERMISSIONS_MIN_ENGINE_VERSION"]
         ),
         "OAUTH_MIN_ENGINE_VERSION": tuple(kas_feat_vals["OAUTH_MIN_ENGINE_VERSION"]),
     }
-    if "KAS_CLIENT_ORIGIN_MIN_KIRO_CLI" in kas_harness_vals:
-        floors["KAS_CLIENT_ORIGIN_MIN_KIRO_CLI"] = tuple(
-            kas_harness_vals["KAS_CLIENT_ORIGIN_MIN_KIRO_CLI"]
-        )
+    optional_floor_sources: tuple[tuple[str, Mapping[str, Any]], ...] = (
+        ("KAS_AGENT_PROMPT_MIN_KIRO_CLI", kas_harness_vals),
+        ("KAS_CLIENT_ORIGIN_MIN_KIRO_CLI", kas_harness_vals),
+        ("KAS_AUTH_CLIENT_MIN_KIRO_CLI", kiro_cli_vals),
+        ("KAS_AGENT_PROMPT_MIN_ENGINE", kas_prompt_vals),
+        ("KAS_CHECKS_AUTO_APPROVALS_MIN_ENGINE_VERSION", kas_pin_vals),
+    )
+    for floor_name, source_vals in optional_floor_sources:
+        raw_floor = source_vals.get(floor_name)
+        if raw_floor is not None:
+            floors[floor_name] = tuple(raw_floor)
 
     kas_extension_methods = (
         types_vals["METHOD_KAS_SESSION_COMPACT"],
