@@ -1,3 +1,10 @@
+## [1.16.0](https://github.com/benwart/agy-acp/compare/v1.15.5...v1.16.0) (2026-12-22)
+
+### Features
+
+* **cli:** add kas-shim command with macOS LaunchAgent watcher ([040d466](https://github.com/benwart/agy-acp/commit/040d46677d92530673e3a0f99058eba06de45204))
+* **cli:** add kas-shim command with macOS LaunchAgent watcher ([#46](https://github.com/benwart/agy-acp/issues/46)) ([d16f8ae](https://github.com/benwart/agy-acp/commit/d16f8ae8a5be63bf5c4944f0af1c3d2b0bc45973))
+
 ## [1.15.5](https://github.com/benwart/agy-acp/compare/v1.15.4...v1.15.5) (2026-12-19)
 
 ### Bug Fixes
